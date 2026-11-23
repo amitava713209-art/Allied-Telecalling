@@ -41,6 +41,13 @@ document.addEventListener("DOMContentLoaded", () => {
   checkCallerSecurityAccess();
   enforceSecurityStatus();
 
+  // Watch for app resume / screen wake to re-verify status
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      enforceSecurityStatus();
+    }
+  });
+
   // 1. Load data from LocalStorage
   loadStoredData();
   
@@ -2680,8 +2687,12 @@ async function enforceSecurityStatus() {
     try {
       const doc = await db.collection('users').doc(name.toLowerCase()).get();
       if (doc.exists && doc.data().status && doc.data().status.toLowerCase() !== 'active') {
+        const userStatus = (doc.data().status || "").toLowerCase();
         try { localStorage.removeItem("telecaller_auth_token"); } catch(e) {}
         try { sessionStorage.removeItem("telecaller_auth_token"); } catch(e) {}
+        if (userStatus === "suspended") {
+          try { sessionStorage.setItem("maintenance_notice", "true"); } catch(e){}
+        }
         location.reload();
       }
     } catch (e) {
@@ -2709,6 +2720,16 @@ function checkCallerSecurityAccess() {
   if (!isAuth) {
     if (modal) modal.classList.remove('hidden');
     if (badgeName) badgeName.innerText = 'Locked';
+    try {
+      if (sessionStorage.getItem('maintenance_notice')) {
+        sessionStorage.removeItem('maintenance_notice');
+        const errBox = document.getElementById('auth-error-msg');
+        if (errBox) {
+          errBox.innerText = '⚠️ Server maintenance in progress. Please try again later.';
+          errBox.classList.remove('hidden');
+        }
+      }
+    } catch(e){}
     return;
   }
 
@@ -2804,6 +2825,11 @@ async function handleCallerLogin(event) {
     }
 
     if (userData.status && userData.status.toLowerCase() !== 'active') {
+      if (userData.status.toLowerCase() === 'suspended') {
+        showErr('⚠️ Server maintenance in progress. Please try again later.');
+        db.collection('audit_logs').add({ timestamp: new Date().toISOString(), callerName: nameVal, eventType: 'SUSPENDED_LOGIN_ATTEMPT', details: 'Login attempt while temporarily suspended from device: ' + deviceId });
+        return;
+      }
       showErr('Error: Account Revoked. Please contact Admin.');
       db.collection('audit_logs').add({ timestamp: new Date().toISOString(), callerName: nameVal, eventType: 'BLOCKED_LOGIN', details: 'Attempted login on revoked account from device: ' + deviceId });
       return;
