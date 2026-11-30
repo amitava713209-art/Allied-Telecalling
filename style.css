@@ -1475,3 +1475,156 @@ button, input, select, textarea {
 
   .history-filters { top: 53px; }
 }
+
+
+/* =============================================
+   🔒 ANTI-THEFT & DATA PROTECTION (NON-ADMINS)
+   ============================================= */
+body.anti-theft-mode,
+body.anti-theft-mode table,
+body.anti-theft-mode .lead-card,
+body.anti-theft-mode .panel-body,
+body.anti-theft-mode .call-record-item,
+body.anti-theft-mode .lead-card * {
+  -webkit-user-select: none !important;
+  -moz-user-select: none !important;
+  -ms-user-select: none !important;
+  user-select: none !important;
+  -webkit-touch-callout: none !important;
+}
+
+@media print {
+  body.anti-theft-mode {
+    display: none !important;
+  }
+}
+
+/* =============================================
+   👥 ADMIN TEAM & FOLDER MODAL STYLING
+   ============================================= */
+.team-user-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 1rem;
+  margin-bottom: 1rem;
+  transition: all 0.2s ease;
+}
+.team-user-card:hover {
+  border-color: #cbd5e1;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+}
+.team-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.75rem;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.team-user-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.team-user-name {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #0f172a;
+  text-transform: capitalize;
+}
+.team-role-tag {
+  font-size: 0.7rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.team-role-admin {
+  background: #fef3c7;
+  color: #b45309;
+}
+.team-role-caller {
+  background: #e0e7ff;
+  color: #4338ca;
+}
+.team-grid-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+@media (max-width: 600px) {
+  .team-grid-controls {
+    grid-template-columns: 1fr;
+  }
+}
+.team-control-group label {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #64748b;
+  margin-bottom: 0.25rem;
+}
+.team-control-group select,
+.team-control-group input {
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.85rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+}
+.team-device-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8rem;
+  color: #334155;
+  margin-bottom: 0.75rem;
+}
+.team-folders-section {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 0.75rem;
+}
+.team-folders-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 0.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.team-folder-checkboxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.team-folder-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  padding: 0.3rem 0.6rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  cursor: pointer;
+  user-select: none;
+}
+.team-folder-pill input[type="checkbox"] {
+  cursor: pointer;
+  accent-color: #4f46e5;
+}
+.team-folder-pill.active-pill {
+  background: #eef2ff;
+  border-color: #a5b4fc;
+  color: #3730a3;
+  font-weight: 600;
+}

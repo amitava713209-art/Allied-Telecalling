@@ -1462,6 +1462,11 @@ function clearTodayLogs() {
 
 // --- Export to CSV Generator ---
 function exportCallLogsToCSV() {
+  const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+  if (role !== 'Admin') {
+    showToast("Access Restricted", "Exporting data is restricted to Administrator only.", "error");
+    return;
+  }
   if (callLogs.length === 0) {
     showToast("No Data", "There are no logged calls to export yet.", "error");
     return;
@@ -2090,7 +2095,19 @@ function mergeLeadQueue(remoteQueue) {
     }
   });
 
-  leadQueue = Array.from(map.values());
+  const userRole = localStorage.getItem('telecaller_user_role') || 'Caller';
+  let allowedFolders = ['ALL'];
+  try {
+    const raw = localStorage.getItem('telecaller_assigned_folders');
+    if (raw) allowedFolders = JSON.parse(raw);
+  } catch(e){}
+  const isRestrictedCaller = (userRole !== 'Admin') && !allowedFolders.includes('ALL');
+
+  if (isRestrictedCaller) {
+    leadQueue = Array.from(map.values()).filter(l => allowedFolders.includes(l.sourceFile || "General Batch"));
+  } else {
+    leadQueue = Array.from(map.values());
+  }
 }
 
 function saveLeadQueueToLocalStorage() {
@@ -2245,16 +2262,28 @@ function renderLeadQueue(leadsToShow) {
   const dirSelect = document.getElementById('batch-directory-select');
   if (!container) return;
 
+  const userRole = localStorage.getItem('telecaller_user_role') || 'Caller';
+  let allowedFolders = ['ALL'];
+  try {
+    const raw = localStorage.getItem('telecaller_assigned_folders');
+    if (raw) allowedFolders = JSON.parse(raw);
+  } catch(e){}
+  const isRestrictedCaller = (userRole !== 'Admin') && !allowedFolders.includes('ALL');
+
   // 1. Populate Lead Directory Selector Dropdown
   if (dirSelect) {
     const dirCounts = {};
     leadQueue.forEach(l => {
       const src = l.sourceFile || "General Batch";
-      dirCounts[src] = (dirCounts[src] || 0) + 1;
+      if (!isRestrictedCaller || allowedFolders.includes(src)) {
+        dirCounts[src] = (dirCounts[src] || 0) + 1;
+      }
     });
 
     const previousSelection = dirSelect.value || activeBatchDirectory;
-    dirSelect.innerHTML = `<option value="ALL">📂 All Lead Directories (${leadQueue.length} total)</option>`;
+    dirSelect.innerHTML = isRestrictedCaller 
+      ? `<option value="ALL">📂 My Assigned Folders (${Object.values(dirCounts).reduce((a,b)=>a+b,0)} leads)</option>`
+      : `<option value="ALL">📂 All Lead Directories (${leadQueue.length} total)</option>`;
     
     Object.keys(dirCounts).sort().forEach(dirName => {
       const opt = document.createElement('option');
@@ -2273,6 +2302,9 @@ function renderLeadQueue(leadsToShow) {
 
   // 2. Filter list by Directory & Search Query
   let displayList = leadsToShow !== undefined ? leadsToShow : leadQueue;
+  if (isRestrictedCaller) {
+    displayList = displayList.filter(l => allowedFolders.includes(l.sourceFile || "General Batch"));
+  }
   if (activeBatchDirectory && activeBatchDirectory !== "ALL") {
     displayList = displayList.filter(l => (l.sourceFile || "General Batch") === activeBatchDirectory);
   }
@@ -2739,6 +2771,13 @@ function checkCallerSecurityAccess() {
   if (agentInput) agentInput.value = name;
 
   const isAdmin = (role === 'Admin');
+  const adminTeamBtn = document.getElementById('admin-team-btn');
+  if (adminTeamBtn) adminTeamBtn.style.display = isAdmin ? 'flex' : 'none';
+  if (isAdmin) {
+    document.body.classList.remove('anti-theft-mode');
+  } else {
+    document.body.classList.add('anti-theft-mode');
+  }
   if (exportBtn)   exportBtn.style.display   = isAdmin ? 'inline-flex' : 'none';
   if (uploadLabel) uploadLabel.style.display = isAdmin ? 'flex' : 'none';
   if (clearBtn)    clearBtn.style.display    = isAdmin ? 'flex' : 'none';
@@ -2856,6 +2895,8 @@ async function handleCallerLogin(event) {
     // ✅ SUCCESS — write token then show app
     const n = userData.name || nameVal;
     const r = userData.role || 'Caller';
+    const assignedFolders = (userData.assignedFolders && Array.isArray(userData.assignedFolders)) ? userData.assignedFolders : ['ALL'];
+    try { localStorage.setItem('telecaller_assigned_folders', JSON.stringify(assignedFolders)); } catch(e){}
     
     try { localStorage.setItem('telecaller_auth_token', 'TRUE'); } catch(e){}
     try { localStorage.setItem('telecaller_agent_name', n); } catch(e){}
@@ -2882,6 +2923,7 @@ function logoutCaller() {
     try { localStorage.removeItem("telecaller_auth_token"); } catch(e) {}
     try { localStorage.removeItem("telecaller_agent_name"); } catch(e) {}
     try { localStorage.removeItem("telecaller_user_role"); } catch(e) {}
+    try { localStorage.removeItem("telecaller_assigned_folders"); } catch(e) {}
     try { sessionStorage.removeItem("telecaller_auth_token"); } catch(e) {}
     try { sessionStorage.removeItem("telecaller_agent_name"); } catch(e) {}
     try { sessionStorage.removeItem("telecaller_user_role"); } catch(e) {}
@@ -2987,3 +3029,283 @@ window.addEventListener('unhandledrejection', function (e) {
   }
   console.error('Unhandled Promise Rejection:', e);
 });
+
+
+// =============================================
+// 🔒 ANTI-THEFT & DATA PROTECTION SYSTEM
+// =============================================
+function initAntiTheftProtections() {
+  // Prevent contextmenu (right-click and mobile long-press selection)
+  document.addEventListener('contextmenu', (e) => {
+    const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+    if (role !== 'Admin') {
+      e.preventDefault();
+      return false;
+    }
+  }, { capture: true });
+
+  // Prevent keyboard shortcuts (Ctrl+C, Cmd+C, Ctrl+A, Ctrl+U, Ctrl+P, Ctrl+S, F12, PrintScreen)
+  document.addEventListener('keydown', (e) => {
+    const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+    if (role !== 'Admin') {
+      const key = (e.key || '').toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && ['c', 'a', 'u', 'p', 's'].includes(key)) {
+        e.preventDefault();
+        return false;
+      }
+      if (e.key === 'PrintScreen' || e.keyCode === 44 || e.key === 'F12') {
+        e.preventDefault();
+        return false;
+      }
+    }
+  }, { capture: true });
+
+  // Prevent copy event
+  document.addEventListener('copy', (e) => {
+    const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+    if (role !== 'Admin') {
+      e.preventDefault();
+      return false;
+    }
+  }, { capture: true });
+
+  // Prevent drag
+  document.addEventListener('dragstart', (e) => {
+    const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+    if (role !== 'Admin') {
+      e.preventDefault();
+      return false;
+    }
+  }, { capture: true });
+}
+
+// Call on init
+document.addEventListener('DOMContentLoaded', () => {
+  initAntiTheftProtections();
+});
+
+// =============================================
+// 👥 ADMIN TEAM & FOLDER ACCESS CONTROLLER
+// =============================================
+async function openAdminTeamModal() {
+  const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+  if (role !== 'Admin') {
+    showToast('Access Denied', 'Only Admin can access team management.', 'error');
+    return;
+  }
+  const modal = document.getElementById('admin-team-modal');
+  const body = document.getElementById('admin-team-modal-body');
+  if (modal) modal.classList.remove('hidden-modal');
+  if (!db) {
+    if (body) body.innerHTML = '<div style="color:red;padding:1rem;">Database not connected.</div>';
+    return;
+  }
+
+  if (body) {
+    body.innerHTML = `
+      <div style="text-align:center; padding:2rem; color:#64748b;">
+        <i data-lucide="loader-2" class="spin-icon"></i> Loading team data...
+      </div>
+    `;
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  try {
+    const snap = await db.collection('users').get();
+    const users = [];
+    snap.forEach(doc => {
+      users.push({ id: doc.id, ...doc.data() });
+    });
+
+    // Detect all unique folder names in leadQueue
+    const detectedFolders = new Set(['Imported Leads', 'General Batch']);
+    leadQueue.forEach(l => {
+      if (l.sourceFile) detectedFolders.add(l.sourceFile.trim());
+    });
+    const folderList = Array.from(detectedFolders).sort();
+
+    renderAdminTeamList(users, folderList);
+  } catch (err) {
+    console.error('Error fetching users:', err);
+    if (body) body.innerHTML = `<div style="color:red;padding:1rem;">Failed to load team data: ${err.message}</div>`;
+  }
+}
+
+function closeAdminTeamModal() {
+  const modal = document.getElementById('admin-team-modal');
+  if (modal) modal.classList.add('hidden-modal');
+}
+
+function renderAdminTeamList(users, folderList) {
+  const body = document.getElementById('admin-team-modal-body');
+  if (!body) return;
+
+  if (users.length === 0) {
+    body.innerHTML = '<p style="color:#64748b;">No users found in database.</p>';
+    return;
+  }
+
+  let html = `<div style="margin-bottom:1rem; font-size:0.85rem; color:#475569;">
+    Manage caller access status, reset bound phones, and assign visible lead folders in 1 click.
+  </div>`;
+
+  users.forEach(u => {
+    const uid = u.id;
+    const name = u.name || uid;
+    const role = u.role || 'Caller';
+    const status = (u.status || 'Active').toLowerCase();
+    const pin = u.pin || '----';
+    const boundDevice = u.boundDevice || '';
+    const assignedFolders = (u.assignedFolders && Array.isArray(u.assignedFolders)) ? u.assignedFolders : ['ALL'];
+    const hasAll = assignedFolders.includes('ALL');
+
+    const roleTagClass = role === 'Admin' ? 'team-role-admin' : 'team-role-caller';
+
+    html += `
+      <div class="team-user-card" id="user-card-${uid}">
+        <div class="team-card-header">
+          <div class="team-user-title">
+            <span class="team-user-name">${name}</span>
+            <span class="team-role-tag ${roleTagClass}">${role}</span>
+          </div>
+          <div style="font-size:0.8rem; color:#64748b;">
+            PIN: <strong style="color:#0f172a; font-family:monospace;">${pin}</strong>
+          </div>
+        </div>
+
+        <div class="team-grid-controls">
+          <div class="team-control-group">
+            <label>Account Status</label>
+            <select id="user-status-${uid}" style="font-weight:600; color:${status === 'active' ? '#166534' : (status === 'suspended' ? '#854d0e' : '#991b1b')};">
+              <option value="Active" ${status === 'active' ? 'selected' : ''}>🟢 Active</option>
+              <option value="suspended" ${status === 'suspended' ? 'selected' : ''}>🟡 Silent Hold (Under Maintenance)</option>
+              <option value="revoked" ${status === 'revoked' ? 'selected' : ''}>🔴 Revoked (Permanent Lockout)</option>
+            </select>
+          </div>
+          <div class="team-control-group">
+            <label>Login PIN</label>
+            <input type="text" id="user-pin-${uid}" value="${pin}" maxlength="8" style="font-family:monospace;">
+          </div>
+        </div>
+
+        <div class="team-device-status">
+          <div>
+            ${boundDevice ? `📱 <strong>Bound:</strong> <code>${boundDevice}</code>` : '🔓 <strong>Device:</strong> Not bound (any phone allowed)'}
+          </div>
+          ${boundDevice ? `<button type="button" class="btn-outline" style="padding:3px 8px; font-size:0.75rem; border-color:#fca5a5; color:#dc2626;" onclick="adminResetDevice('${uid}')">Unlock Phone</button>` : ''}
+        </div>
+
+        ${role !== 'Admin' ? `
+        <div class="team-folders-section">
+          <div class="team-folders-title">
+            <span>📁 Allowed Lead Folders / Campaigns</span>
+            <span style="font-size:0.7rem; font-weight:400; color:#64748b;">Select folders this caller can see</span>
+          </div>
+          <div class="team-folder-checkboxes">
+            <label class="team-folder-pill ${hasAll ? 'active-pill' : ''}">
+              <input type="checkbox" id="user-folder-${uid}-ALL" value="ALL" ${hasAll ? 'checked' : ''} onchange="toggleAllFolderCheckbox('${uid}', this)">
+              📂 All Folders
+            </label>
+            ${folderList.map(f => {
+              const checked = hasAll || assignedFolders.includes(f);
+              return `
+                <label class="team-folder-pill ${checked ? 'active-pill' : ''}">
+                  <input type="checkbox" class="user-folder-item-${uid}" value="${f}" ${checked ? 'checked' : ''} ${hasAll ? 'disabled' : ''} onchange="updateFolderPillStyle(this)">
+                  📄 ${f}
+                </label>
+              `;
+            }).join('')}
+          </div>
+        </div>
+        ` : '<div style="font-size:0.75rem; color:#64748b; font-style:italic;">Admin has access to all lead folders automatically.</div>'}
+
+        <div style="margin-top:0.75rem; text-align:right;">
+          <button type="button" class="save-btn-sm" onclick="adminSaveUser('${uid}')" id="save-btn-${uid}">
+            <i data-lucide="check"></i> Save User Access
+          </button>
+        </div>
+      </div>
+    `;
+  });
+
+  body.innerHTML = html;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+async function adminResetDevice(uid) {
+  if (!confirm(`Unlock device for ${uid}? They will be able to log in from a new phone.`)) return;
+  try {
+    await db.collection('users').doc(uid).update({ boundDevice: '' });
+    showToast('Device Unlocked', `Phone lock cleared for ${uid}.`, 'success');
+    openAdminTeamModal();
+  } catch(e) {
+    showToast('Error', e.message, 'error');
+  }
+}
+
+async function adminSaveUser(uid) {
+  const statusSelect = document.getElementById(`user-status-${uid}`);
+  const pinInput = document.getElementById(`user-pin-${uid}`);
+  const btn = document.getElementById(`save-btn-${uid}`);
+
+  const newStatus = statusSelect ? statusSelect.value : 'Active';
+  const newPin = pinInput ? pinInput.value.trim() : '1234';
+
+  let selectedFolders = ['ALL'];
+  const allCheckbox = document.getElementById(`user-folder-${uid}-ALL`);
+  if (allCheckbox && !allCheckbox.checked) {
+    selectedFolders = [];
+    const itemBoxes = document.querySelectorAll(`.user-folder-item-${uid}`);
+    itemBoxes.forEach(box => {
+      if (box.checked) selectedFolders.push(box.value);
+    });
+    if (selectedFolders.length === 0) selectedFolders = ['ALL'];
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i data-lucide="loader-2" class="spin-icon"></i> Saving...';
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  try {
+    await db.collection('users').doc(uid).update({
+      status: newStatus,
+      pin: newPin,
+      assignedFolders: selectedFolders
+    });
+    showToast('Changes Saved', `Permissions for ${uid} successfully updated!`, 'success');
+  } catch (err) {
+    showToast('Save Failed', err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '<i data-lucide="check"></i> Save User Access';
+      if (window.lucide) window.lucide.createIcons();
+    }
+  }
+}
+
+function toggleAllFolderCheckbox(uid, allCheckbox) {
+  const itemBoxes = document.querySelectorAll(`.user-folder-item-${uid}`);
+  itemBoxes.forEach(box => {
+    box.disabled = allCheckbox.checked;
+    if (allCheckbox.checked) {
+      box.checked = true;
+      box.parentElement.classList.add('active-pill');
+    }
+  });
+  if (allCheckbox.checked) {
+    allCheckbox.parentElement.classList.add('active-pill');
+  } else {
+    allCheckbox.parentElement.classList.remove('active-pill');
+  }
+}
+
+function updateFolderPillStyle(checkbox) {
+  if (checkbox.checked) {
+    checkbox.parentElement.classList.add('active-pill');
+  } else {
+    checkbox.parentElement.classList.remove('active-pill');
+  }
+}
