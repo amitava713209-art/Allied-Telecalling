@@ -3155,6 +3155,12 @@ async function openAdminTeamModal() {
   const modal = document.getElementById('admin-team-modal');
   const body = document.getElementById('admin-team-modal-body');
   if (modal) modal.classList.remove('hidden-modal');
+  const teamBtn = document.getElementById('admin-tab-team');
+  const auditBtn = document.getElementById('admin-tab-audit');
+  if (teamBtn && auditBtn) {
+    teamBtn.style.background = '#4f46e5'; teamBtn.style.color = '#fff'; teamBtn.style.borderColor = '#4f46e5';
+    auditBtn.style.background = '#fff'; auditBtn.style.color = '#334155'; auditBtn.style.borderColor = '#cbd5e1';
+  }
   if (!db) {
     if (body) body.innerHTML = '<div style="color:red;padding:1rem;">Database not connected.</div>';
     return;
@@ -3517,5 +3523,128 @@ function updateFolderPillStyle(checkbox) {
     checkbox.parentElement.classList.add('active-pill');
   } else {
     checkbox.parentElement.classList.remove('active-pill');
+  }
+}
+
+// =============================================
+// 🔍 ADMIN SECURITY AUDIT TRAIL VIEWER
+// =============================================
+let cachedAuditLogs = [];
+
+function switchAdminModalTab(tab) {
+  const teamBtn = document.getElementById('admin-tab-team');
+  const auditBtn = document.getElementById('admin-tab-audit');
+  if (teamBtn && auditBtn) {
+    if (tab === 'audit') {
+      auditBtn.style.background = '#4f46e5';
+      auditBtn.style.color = '#fff';
+      auditBtn.style.borderColor = '#4f46e5';
+      teamBtn.style.background = '#fff';
+      teamBtn.style.color = '#334155';
+      teamBtn.style.borderColor = '#cbd5e1';
+      loadSecurityAuditLogs();
+    } else {
+      teamBtn.style.background = '#4f46e5';
+      teamBtn.style.color = '#fff';
+      teamBtn.style.borderColor = '#4f46e5';
+      auditBtn.style.background = '#fff';
+      auditBtn.style.color = '#334155';
+      auditBtn.style.borderColor = '#cbd5e1';
+      openAdminTeamModal();
+    }
+  }
+}
+
+async function loadSecurityAuditLogs() {
+  const body = document.getElementById('admin-team-modal-body');
+  if (!body) return;
+  if (!db) {
+    body.innerHTML = '<div style="color:red;padding:1rem;">Database not connected.</div>';
+    return;
+  }
+
+  body.innerHTML = `
+    <div style="text-align:center; padding:2rem; color:#64748b;">
+      <i data-lucide="loader-2" class="spin-icon"></i> Loading security audit trail...
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+
+  try {
+    const snap = await db.collection('audit_logs').orderBy('timestamp', 'desc').limit(60).get();
+    cachedAuditLogs = [];
+    snap.forEach(doc => {
+      cachedAuditLogs.push({ id: doc.id, ...doc.data() });
+    });
+    renderSecurityAuditLogs('');
+  } catch (err) {
+    console.error('Error loading audit logs:', err);
+    body.innerHTML = `<div style="color:red;padding:1rem;">Failed to load audit logs: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderSecurityAuditLogs(filterQuery) {
+  const body = document.getElementById('admin-team-modal-body');
+  if (!body) return;
+
+  const q = (filterQuery || '').toLowerCase().trim();
+  const filtered = cachedAuditLogs.filter(log => {
+    if (!q) return true;
+    return (log.callerName || '').toLowerCase().includes(q) ||
+           (log.eventType || '').toLowerCase().includes(q) ||
+           (log.details || '').toLowerCase().includes(q);
+  });
+
+  const badgeStyles = {
+    'LOGIN': { bg: '#dcfce7', color: '#166534', label: '🟢 LOGIN' },
+    'UNAUTHORIZED_DEVICE': { bg: '#fee2e2', color: '#991b1b', label: '🚨 2ND PHONE BLOCKED' },
+    'FAILED_LOGIN': { bg: '#fef3c7', color: '#92400e', label: '⚠️ WRONG PIN' },
+    'BLOCKED_LOGIN': { bg: '#fee2e2', color: '#991b1b', label: '⛔ REVOKED BLOCK' },
+    'SUSPENDED_LOGIN_ATTEMPT': { bg: '#fef9c3', color: '#854d0e', label: '🟡 HELD LOGIN ATTEMPT' }
+  };
+
+  let html = `
+    <div style="display:flex; gap:0.5rem; margin-bottom:0.85rem; align-items:center;">
+      <input type="search" id="audit-log-search" value="${escapeHtml(filterQuery || '')}" oninput="renderSecurityAuditLogs(this.value)" placeholder="🔍 Filter by name, device ID, or alert..." style="flex:1; padding:0.5rem 0.75rem; border:1px solid #cbd5e1; border-radius:8px; font-size:0.85rem;">
+      <button type="button" class="btn-outline" onclick="loadSecurityAuditLogs()" style="padding:0.45rem 0.75rem; font-size:0.8rem;">↻ Refresh</button>
+    </div>
+    <div style="font-size:0.75rem; color:#64748b; margin-bottom:0.75rem;">
+      Showing ${filtered.length} of latest ${cachedAuditLogs.length} security events (IST). Any attempt to log in from a second phone is automatically blocked & flagged in red.
+    </div>
+  `;
+
+  if (filtered.length === 0) {
+    html += '<p style="color:#64748b; text-align:center; padding:1.5rem;">No matching security events found.</p>';
+  } else {
+    filtered.forEach(log => {
+      const style = badgeStyles[log.eventType] || { bg: '#f1f5f9', color: '#334155', label: escapeHtml(log.eventType || 'EVENT') };
+      let timeStr = log.timestamp || '';
+      try {
+        const d = new Date(log.timestamp);
+        if (!isNaN(d.getTime())) {
+          timeStr = d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true });
+        }
+      } catch(e){}
+
+      html += `
+        <div style="background:#fff; border:1px solid ${log.eventType === 'UNAUTHORIZED_DEVICE' ? '#fca5a5' : '#e2e8f0'}; border-left:4px solid ${style.color}; border-radius:8px; padding:0.65rem 0.85rem; margin-bottom:0.5rem;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.35rem; margin-bottom:0.25rem;">
+            <div style="display:flex; align-items:center; gap:0.45rem;">
+              <strong style="color:#0f172a; font-size:0.9rem; text-transform:capitalize;">${escapeHtml(log.callerName || 'Unknown')}</strong>
+              <span style="background:${style.bg}; color:${style.color}; font-size:0.7rem; font-weight:700; padding:2px 7px; border-radius:999px;">${style.label}</span>
+            </div>
+            <span style="font-size:0.75rem; color:#64748b;">${escapeHtml(timeStr)}</span>
+          </div>
+          <div style="font-size:0.8rem; color:#475569; word-break:break-word;">${escapeHtml(log.details || '')}</div>
+        </div>
+      `;
+    });
+  }
+
+  body.innerHTML = html;
+  const searchEl = document.getElementById('audit-log-search');
+  if (searchEl && filterQuery) {
+    searchEl.focus();
+    searchEl.setSelectionRange(searchEl.value.length, searchEl.value.length);
   }
 }
