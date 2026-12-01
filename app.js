@@ -2019,6 +2019,24 @@ const CACHE_TTL_MS      = 100 * 365 * 24 * 60 * 60 * 1000; // Never auto-expire.
 async function fetchCentralLeadQueue(forceSync = false) {
   if (!db) return;
 
+  // Determine folder access for current user
+  const userRole = localStorage.getItem('telecaller_user_role') || 'Caller';
+  let allowedFolders = ['ALL'];
+  try {
+    const raw = localStorage.getItem('telecaller_assigned_folders');
+    if (raw) allowedFolders = JSON.parse(raw);
+  } catch(e){}
+  const isRestrictedCaller = (userRole !== 'Admin') && !allowedFolders.includes('ALL');
+
+  // If restricted caller has 0 assigned folders, show empty queue with 0 Firestore reads
+  if (isRestrictedCaller && allowedFolders.length === 0) {
+    leadQueue = [];
+    saveLeadQueueToLocalStorage();
+    try { localStorage.setItem(LEADS_CACHE_KEY, '[]'); } catch(e){}
+    renderLeadQueue();
+    return;
+  }
+
   // Step 1: Load from localStorage INSTANTLY (zero Firestore reads)
   const cached = localStorage.getItem(LEADS_CACHE_KEY);
   const cachedTs = parseInt(localStorage.getItem(LEADS_CACHE_TS) || '0', 10);
@@ -2029,7 +2047,9 @@ async function fetchCentralLeadQueue(forceSync = false) {
     try {
       const parsed = JSON.parse(cached);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        leadQueue = parsed;
+        leadQueue = isRestrictedCaller
+          ? parsed.filter(l => allowedFolders.includes(l.sourceFile || "General Batch"))
+          : parsed;
         renderLeadQueue();
         if (!forceSync && cacheValid) {
           // Cache is fresh — no Firestore read needed at all
@@ -2044,11 +2064,21 @@ async function fetchCentralLeadQueue(forceSync = false) {
 
   try {
     showToast('🔄 Syncing leads...', 'Fetching latest leads from server...', 'info');
-    const snapshot = await db.collection('leads').get();
+    let snapshot;
+    if (isRestrictedCaller && allowedFolders.length > 0 && allowedFolders.length <= 30 && !allowedFolders.includes('General Batch')) {
+      // Server-side filtered query: only downloads leads from assigned folders (saves quota + tighter security)
+      snapshot = await db.collection('leads').where('sourceFile', 'in', allowedFolders).get();
+    } else {
+      snapshot = await db.collection('leads').get();
+    }
     const remoteQueue = [];
     snapshot.forEach(doc => remoteQueue.push({ id: doc.id, ...doc.data() }));
 
-    mergeLeadQueue(remoteQueue);
+    if (remoteQueue.length === 0 && isRestrictedCaller) {
+      leadQueue = [];
+    } else {
+      mergeLeadQueue(remoteQueue);
+    }
 
     // Save fresh data + timestamp to localStorage cache
     try {
@@ -2060,7 +2090,7 @@ async function fetchCentralLeadQueue(forceSync = false) {
     saveLeadQueueToLocalStorage();
     renderLeadQueue();
 
-    if (remoteQueue.length > 0) {
+    if (leadQueue.length > 0) {
       showToast('✅ Leads Ready', `${leadQueue.length} leads loaded!`, 'success');
     }
   } catch (err) {
@@ -2718,14 +2748,31 @@ async function enforceSecurityStatus() {
   if (name) {
     try {
       const doc = await db.collection('users').doc(name.toLowerCase()).get();
-      if (doc.exists && doc.data().status && doc.data().status.toLowerCase() !== 'active') {
-        const userStatus = (doc.data().status || "").toLowerCase();
+      if (!doc.exists) return;
+      const data = doc.data();
+      if (data.status && data.status.toLowerCase() !== 'active') {
+        const userStatus = (data.status || "").toLowerCase();
         try { localStorage.removeItem("telecaller_auth_token"); } catch(e) {}
         try { sessionStorage.removeItem("telecaller_auth_token"); } catch(e) {}
         if (userStatus === "suspended") {
           try { sessionStorage.setItem("maintenance_notice", "true"); } catch(e){}
         }
         location.reload();
+        return;
+      }
+      // Sync assignedFolders live (0 extra Firestore reads)
+      const remoteFolders = (data.assignedFolders && Array.isArray(data.assignedFolders)) ? data.assignedFolders : ['ALL'];
+      const prevRaw = localStorage.getItem('telecaller_assigned_folders') || '["ALL"]';
+      const nextRaw = JSON.stringify(remoteFolders);
+      if (prevRaw !== nextRaw) {
+        try { localStorage.setItem('telecaller_assigned_folders', nextRaw); } catch(e){}
+        leadQueue = [];
+        try {
+          localStorage.removeItem(LEADS_CACHE_KEY);
+          localStorage.removeItem(LEADS_CACHE_TS);
+          localStorage.removeItem('telecaller_lead_queue');
+        } catch(e){}
+        fetchCentralLeadQueue(true);
       }
     } catch (e) {
       // Ignore if offline
@@ -2905,6 +2952,14 @@ async function handleCallerLogin(event) {
     try { sessionStorage.setItem('telecaller_agent_name', n); } catch(e){}
     try { sessionStorage.setItem('telecaller_user_role',  r); } catch(e){}
     
+    // Clear any previous user's cached leads before loading this user's allowed folders
+    leadQueue = [];
+    try {
+      localStorage.removeItem(LEADS_CACHE_KEY);
+      localStorage.removeItem(LEADS_CACHE_TS);
+      localStorage.removeItem('telecaller_lead_queue');
+    } catch(e){}
+
     resetBtn();
     showToast('Access Granted', 'Welcome ' + n + '! System unlocked.', 'success');
     checkCallerSecurityAccess();
@@ -2924,6 +2979,10 @@ function logoutCaller() {
     try { localStorage.removeItem("telecaller_agent_name"); } catch(e) {}
     try { localStorage.removeItem("telecaller_user_role"); } catch(e) {}
     try { localStorage.removeItem("telecaller_assigned_folders"); } catch(e) {}
+    try { localStorage.removeItem(LEADS_CACHE_KEY); } catch(e) {}
+    try { localStorage.removeItem(LEADS_CACHE_TS); } catch(e) {}
+    try { localStorage.removeItem("telecaller_lead_queue"); } catch(e) {}
+    leadQueue = [];
     try { sessionStorage.removeItem("telecaller_auth_token"); } catch(e) {}
     try { sessionStorage.removeItem("telecaller_agent_name"); } catch(e) {}
     try { sessionStorage.removeItem("telecaller_user_role"); } catch(e) {}
@@ -3117,10 +3176,17 @@ async function openAdminTeamModal() {
       users.push({ id: doc.id, ...doc.data() });
     });
 
-    // Detect all unique folder names in leadQueue
+    // Detect all unique folder names in leadQueue + any already assigned to users
     const detectedFolders = new Set(['Imported Leads', 'General Batch']);
     leadQueue.forEach(l => {
       if (l.sourceFile) detectedFolders.add(l.sourceFile.trim());
+    });
+    users.forEach(u => {
+      if (Array.isArray(u.assignedFolders)) {
+        u.assignedFolders.forEach(f => {
+          if (f && f !== 'ALL') detectedFolders.add(String(f).trim());
+        });
+      }
     });
     const folderList = Array.from(detectedFolders).sort();
 
@@ -3140,14 +3206,63 @@ function renderAdminTeamList(users, folderList) {
   const body = document.getElementById('admin-team-modal-body');
   if (!body) return;
 
+  let html = `<div style="margin-bottom:1rem; font-size:0.85rem; color:#475569;">
+    Add new callers, control access status, reset bound phones, and assign visible lead folders in 1 click.
+  </div>`;
+
+  // ➕ ADD NEW CALLER CARD
+  html += `
+    <div class="team-user-card" style="background:#eef2ff; border:1px dashed #6366f1;">
+      <div class="team-card-header" style="margin-bottom:0.5rem;">
+        <div class="team-user-title">
+          <span class="team-user-name" style="color:#3730a3;">➕ Add New Employee / Caller</span>
+        </div>
+      </div>
+      <div class="team-grid-controls">
+        <div class="team-control-group">
+          <label>Caller Name (Login ID)</label>
+          <input type="text" id="new-caller-name" placeholder="e.g. Puja">
+        </div>
+        <div class="team-control-group">
+          <label>Security PIN</label>
+          <input type="text" id="new-caller-pin" placeholder="e.g. 4321" maxlength="8" style="font-family:monospace;">
+        </div>
+      </div>
+      <div class="team-folders-section" style="margin-bottom:0.75rem;">
+        <div class="team-folders-title">
+          <span>📁 Allowed Lead Folders for New Caller</span>
+          <span style="font-size:0.7rem; font-weight:400; color:#64748b;">Uncheck "All Folders" to restrict</span>
+        </div>
+        <div class="team-folder-checkboxes">
+          <label class="team-folder-pill">
+            <input type="checkbox" id="new-caller-folder-ALL" value="ALL" onchange="toggleNewCallerAllFolders(this)">
+            📂 All Folders
+          </label>
+          ${folderList.map(f => `
+            <label class="team-folder-pill">
+              <input type="checkbox" class="new-caller-folder-item" value="${escapeHtml(f)}" onchange="updateFolderPillStyle(this)">
+              📄 ${escapeHtml(f)}
+            </label>
+          `).join('')}
+        </div>
+        <div style="margin-top:0.5rem;">
+          <input type="text" id="new-caller-custom-folder" placeholder="Optional: type a new folder name (e.g. Puja Batch 1)" style="width:100%; padding:0.4rem 0.6rem; font-size:0.8rem; border:1px solid #cbd5e1; border-radius:6px;">
+        </div>
+      </div>
+      <div style="text-align:right;">
+        <button type="button" class="save-btn-sm" id="create-caller-btn" onclick="adminCreateUser()" style="background:#4f46e5;">
+          <i data-lucide="user-plus"></i> Create Caller
+        </button>
+      </div>
+    </div>
+  `;
+
   if (users.length === 0) {
-    body.innerHTML = '<p style="color:#64748b;">No users found in database.</p>';
+    html += '<p style="color:#64748b;">No users found in database.</p>';
+    body.innerHTML = html;
+    if (window.lucide) window.lucide.createIcons();
     return;
   }
-
-  let html = `<div style="margin-bottom:1rem; font-size:0.85rem; color:#475569;">
-    Manage caller access status, reset bound phones, and assign visible lead folders in 1 click.
-  </div>`;
 
   users.forEach(u => {
     const uid = u.id;
@@ -3210,12 +3325,16 @@ function renderAdminTeamList(users, folderList) {
               const checked = hasAll || assignedFolders.includes(f);
               return `
                 <label class="team-folder-pill ${checked ? 'active-pill' : ''}">
-                  <input type="checkbox" class="user-folder-item-${uid}" value="${f}" ${checked ? 'checked' : ''} ${hasAll ? 'disabled' : ''} onchange="updateFolderPillStyle(this)">
-                  📄 ${f}
+                  <input type="checkbox" class="user-folder-item-${uid}" value="${escapeHtml(f)}" ${checked ? 'checked' : ''} ${hasAll ? 'disabled' : ''} onchange="updateFolderPillStyle(this)">
+                  📄 ${escapeHtml(f)}
                 </label>
               `;
             }).join('')}
           </div>
+          <div style="margin-top:0.5rem;">
+            <input type="text" id="user-custom-folder-${uid}" placeholder="Optional: add custom folder name (comma-separated)" style="width:100%; padding:0.35rem 0.6rem; font-size:0.78rem; border:1px solid #cbd5e1; border-radius:6px;">
+          </div>
+          ${(!hasAll && assignedFolders.length === 0) ? '<div style="margin-top:0.4rem; font-size:0.72rem; color:#b45309;">⚠️ No folders selected — this caller currently sees 0 leads.</div>' : ''}
         </div>
         ` : '<div style="font-size:0.75rem; color:#64748b; font-style:italic;">Admin has access to all lead folders automatically.</div>'}
 
@@ -3243,9 +3362,91 @@ async function adminResetDevice(uid) {
   }
 }
 
+async function adminCreateUser() {
+  const nameInput = document.getElementById('new-caller-name');
+  const pinInput = document.getElementById('new-caller-pin');
+  const customFolderInput = document.getElementById('new-caller-custom-folder');
+  const btn = document.getElementById('create-caller-btn');
+
+  const rawName = (nameInput ? nameInput.value : '').trim();
+  const pinVal = (pinInput ? pinInput.value : '').trim();
+  if (!rawName || !pinVal) {
+    showToast('Missing Details', 'Please enter both Caller Name and Security PIN.', 'error');
+    return;
+  }
+
+  const uid = rawName.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!uid) {
+    showToast('Invalid Name', 'Please enter a valid caller name.', 'error');
+    return;
+  }
+
+  let selectedFolders = [];
+  const allBox = document.getElementById('new-caller-folder-ALL');
+  if (allBox && allBox.checked) {
+    selectedFolders = ['ALL'];
+  } else {
+    document.querySelectorAll('.new-caller-folder-item').forEach(box => {
+      if (box.checked) selectedFolders.push(box.value);
+    });
+    if (customFolderInput && customFolderInput.value.trim()) {
+      customFolderInput.value.split(',').forEach(part => {
+        const clean = part.trim();
+        if (clean && !selectedFolders.includes(clean)) selectedFolders.push(clean);
+      });
+    }
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i data-lucide="loader-2" class="spin-icon"></i> Creating...';
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  try {
+    await db.collection('users').doc(uid).set({
+      name: rawName,
+      pin: pinVal,
+      role: 'Caller',
+      status: 'Active',
+      boundDevice: '',
+      assignedFolders: selectedFolders,
+      createdAt: new Date().toISOString()
+    });
+    showToast('Caller Created', `${rawName} added! Folders: ${selectedFolders.length ? selectedFolders.join(', ') : 'None (Restricted)'}`, 'success');
+    openAdminTeamModal();
+  } catch (err) {
+    showToast('Create Failed', err.message, 'error');
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '<i data-lucide="user-plus"></i> Create Caller';
+      if (window.lucide) window.lucide.createIcons();
+    }
+  }
+}
+
+function toggleNewCallerAllFolders(allCheckbox) {
+  document.querySelectorAll('.new-caller-folder-item').forEach(box => {
+    box.disabled = allCheckbox.checked;
+    if (allCheckbox.checked) {
+      box.checked = true;
+      box.parentElement.classList.add('active-pill');
+    } else {
+      box.checked = false;
+      box.parentElement.classList.remove('active-pill');
+    }
+  });
+  if (allCheckbox.checked) {
+    allCheckbox.parentElement.classList.add('active-pill');
+  } else {
+    allCheckbox.parentElement.classList.remove('active-pill');
+  }
+}
+
 async function adminSaveUser(uid) {
   const statusSelect = document.getElementById(`user-status-${uid}`);
   const pinInput = document.getElementById(`user-pin-${uid}`);
+  const customFolderInput = document.getElementById(`user-custom-folder-${uid}`);
   const btn = document.getElementById(`save-btn-${uid}`);
 
   const newStatus = statusSelect ? statusSelect.value : 'Active';
@@ -3259,7 +3460,12 @@ async function adminSaveUser(uid) {
     itemBoxes.forEach(box => {
       if (box.checked) selectedFolders.push(box.value);
     });
-    if (selectedFolders.length === 0) selectedFolders = ['ALL'];
+    if (customFolderInput && customFolderInput.value.trim()) {
+      customFolderInput.value.split(',').forEach(part => {
+        const clean = part.trim();
+        if (clean && !selectedFolders.includes(clean)) selectedFolders.push(clean);
+      });
+    }
   }
 
   if (btn) {
@@ -3275,6 +3481,7 @@ async function adminSaveUser(uid) {
       assignedFolders: selectedFolders
     });
     showToast('Changes Saved', `Permissions for ${uid} successfully updated!`, 'success');
+    openAdminTeamModal();
   } catch (err) {
     showToast('Save Failed', err.message, 'error');
   } finally {
@@ -3293,6 +3500,9 @@ function toggleAllFolderCheckbox(uid, allCheckbox) {
     if (allCheckbox.checked) {
       box.checked = true;
       box.parentElement.classList.add('active-pill');
+    } else {
+      box.checked = false;
+      box.parentElement.classList.remove('active-pill');
     }
   });
   if (allCheckbox.checked) {
