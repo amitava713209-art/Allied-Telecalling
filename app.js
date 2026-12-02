@@ -60,10 +60,9 @@ document.addEventListener("DOMContentLoaded", () => {
   recalculateAnalytics();
   updateSyncBadge();
 
-  // 4. Trigger Automatic Remote Fetch from Sheets in background (Non-blocking)
+  // 4. Trigger Automatic Remote Fetch for recent Call Logs only (<=200 reads, 0 lead reads)
   setTimeout(() => {
     fetchRemoteLogs();
-    fetchCentralLeadQueue();
   }, 100);
 
   // 5. Pre-populate Caller Agent Name from LocalStorage
@@ -2005,6 +2004,11 @@ async function syncCentralLeadQueue(newLeads, replace = false) {
       }
     }
     
+    // Stamp leads_meta so callers' Smart Sync knows a new batch was uploaded (1 write)
+    const uploadTs = Date.now();
+    await db.collection('config').doc('leads_meta').set({ lastUploadAt: uploadTs }, { merge: true }).catch(() => {});
+    try { localStorage.setItem(LEADS_CACHE_TS, String(uploadTs)); } catch(e) {}
+
     console.log(`Lead queue synced to Firebase: ${newLeads ? newLeads.length : 0} leads (replace=${replace}).`);
   } catch (err) {
     console.warn("Could not sync central lead queue:", err);
@@ -2012,58 +2016,151 @@ async function syncCentralLeadQueue(newLeads, replace = false) {
 }
 
 let unsubscribeLeads = null;
+let isFetchingLeads = false;
 const LEADS_CACHE_KEY   = 'allied_leads_cache';
 const LEADS_CACHE_TS    = 'allied_leads_cache_ts';
-const CACHE_TTL_MS      = 100 * 365 * 24 * 60 * 60 * 1000; // Never auto-expire. Rely on manual sync and callLog diffing
+const CACHE_TTL_MS      = 100 * 365 * 24 * 60 * 60 * 1000; // Never auto-expire. Rely on IndexedDB + Smart Sync
+
+// --- IndexedDB Storage Engine (handles 30,000+ leads easily; no 5MB localStorage limit!) ---
+const LeadsIDB = {
+  dbName: 'allied_telecalling_idb',
+  storeName: 'kv',
+  open() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') return reject(new Error('No IndexedDB'));
+      const req = indexedDB.open(this.dbName, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(this.storeName)) {
+          req.result.createObjectStore(this.storeName);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async save(leads) {
+    try {
+      const idb = await this.open();
+      return await new Promise((resolve, reject) => {
+        const tx = idb.transaction(this.storeName, 'readwrite');
+        tx.objectStore(this.storeName).put(leads, 'leads_cache');
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('IndexedDB save failed:', e);
+      return false;
+    }
+  },
+  async load() {
+    try {
+      const idb = await this.open();
+      return await new Promise((resolve, reject) => {
+        const tx = idb.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).get('leads_cache');
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : null);
+        req.onerror = () => reject(req.error);
+      });
+    } catch (e) {
+      return null;
+    }
+  },
+  async clear() {
+    try {
+      const idb = await this.open();
+      return await new Promise((resolve, reject) => {
+        const tx = idb.transaction(this.storeName, 'readwrite');
+        tx.objectStore(this.storeName).delete('leads_cache');
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      return false;
+    }
+  }
+};
+
+// --- Smart Sync Button: refreshes call logs (<=200 reads) + checks 1-read leads_meta before pulling leads ---
+async function smartSyncAll() {
+  await fetchRemoteLogs();
+  if (!db) return;
+
+  try {
+    const localTs = parseInt(localStorage.getItem(LEADS_CACHE_TS) || '0', 10);
+    let needLeadSync = (leadQueue.length === 0);
+
+    if (!needLeadSync) {
+      const metaDoc = await db.collection('config').doc('leads_meta').get();
+      if (metaDoc.exists && metaDoc.data().lastUploadAt && metaDoc.data().lastUploadAt > localTs) {
+        needLeadSync = true;
+      }
+    }
+
+    if (needLeadSync) {
+      await fetchCentralLeadQueue(true);
+    } else {
+      showToast('✅ Up to Date', 'Call logs synced! No new lead uploads needed (0 lead reads used).', 'success');
+    }
+  } catch (e) {
+    console.warn('Smart sync check failed:', e);
+  }
+}
+window.smartSyncAll = smartSyncAll;
 
 async function fetchCentralLeadQueue(forceSync = false) {
   if (!db) return;
+  if (isFetchingLeads) return; // Prevent duplicate simultaneous fetches
+  isFetchingLeads = true;
 
-  // Determine folder access for current user
-  const userRole = localStorage.getItem('telecaller_user_role') || 'Caller';
-  let allowedFolders = ['ALL'];
   try {
-    const raw = localStorage.getItem('telecaller_assigned_folders');
-    if (raw) allowedFolders = JSON.parse(raw);
-  } catch(e){}
-  const isRestrictedCaller = (userRole !== 'Admin') && !allowedFolders.includes('ALL');
-
-  // If restricted caller has 0 assigned folders, show empty queue with 0 Firestore reads
-  if (isRestrictedCaller && allowedFolders.length === 0) {
-    leadQueue = [];
-    saveLeadQueueToLocalStorage();
-    try { localStorage.setItem(LEADS_CACHE_KEY, '[]'); } catch(e){}
-    renderLeadQueue();
-    return;
-  }
-
-  // Step 1: Load from localStorage INSTANTLY (zero Firestore reads)
-  const cached = localStorage.getItem(LEADS_CACHE_KEY);
-  const cachedTs = parseInt(localStorage.getItem(LEADS_CACHE_TS) || '0', 10);
-  const cacheAge = Date.now() - cachedTs;
-  const cacheValid = cached && cacheAge < CACHE_TTL_MS;
-
-  if (cached && leadQueue.length === 0) {
+    // Determine folder access for current user
+    const userRole = localStorage.getItem('telecaller_user_role') || 'Caller';
+    let allowedFolders = ['ALL'];
     try {
-      const parsed = JSON.parse(cached);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        leadQueue = isRestrictedCaller
-          ? parsed.filter(l => allowedFolders.includes(l.sourceFile || "General Batch"))
-          : parsed;
-        renderLeadQueue();
-        if (!forceSync && cacheValid) {
-          // Cache is fresh — no Firestore read needed at all
-          return;
-        }
+      const raw = localStorage.getItem('telecaller_assigned_folders');
+      if (raw) allowedFolders = JSON.parse(raw);
+    } catch(e){}
+    const isRestrictedCaller = (userRole !== 'Admin') && !allowedFolders.includes('ALL');
+
+    // If restricted caller has 0 assigned folders, show empty queue with 0 Firestore reads
+    if (isRestrictedCaller && allowedFolders.length === 0) {
+      leadQueue = [];
+      await LeadsIDB.save([]);
+      saveLeadQueueToLocalStorage();
+      renderLeadQueue();
+      return;
+    }
+
+    // Step 1: Load from IndexedDB (supports 30,000+ leads!) or legacy localStorage INSTANTLY (0 Firestore reads)
+    if (!forceSync) {
+      let cachedLeads = await LeadsIDB.load();
+      if (!cachedLeads || cachedLeads.length === 0) {
+        try {
+          const legacy = localStorage.getItem(LEADS_CACHE_KEY) || localStorage.getItem('telecaller_lead_queue');
+          if (legacy) {
+            const parsed = JSON.parse(legacy);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              cachedLeads = parsed;
+              await LeadsIDB.save(cachedLeads); // Migrate to IndexedDB
+            }
+          }
+        } catch(e) {}
       }
-    } catch(e) {}
-  }
 
-  // Step 2: Only hit Firestore if cache is stale OR force sync requested
-  if (!forceSync && cacheValid && leadQueue.length > 0) return;
+      if (cachedLeads && cachedLeads.length > 0) {
+        leadQueue = isRestrictedCaller
+          ? cachedLeads.filter(l => allowedFolders.includes(l.sourceFile || "General Batch"))
+          : cachedLeads;
+        if (!localStorage.getItem(LEADS_CACHE_TS)) {
+          try { localStorage.setItem(LEADS_CACHE_TS, String(Date.now())); } catch(e) {}
+        }
+        renderLeadQueue();
+        return; // Cache loaded cleanly — 0 Firestore reads!
+      }
+    }
 
-  try {
-    showToast('🔄 Syncing leads...', 'Fetching latest leads from server...', 'info');
+    // Step 2: Cache is genuinely empty OR forceSync requested -> fetch from Firestore ONCE
+    showToast('🔄 Syncing leads...', 'Downloading leads once to device cache...', 'info');
     let snapshot;
     if (isRestrictedCaller && allowedFolders.length > 0 && allowedFolders.length <= 30 && !allowedFolders.includes('General Batch')) {
       // Server-side filtered query: only downloads leads from assigned folders (saves quota + tighter security)
@@ -2080,22 +2177,27 @@ async function fetchCentralLeadQueue(forceSync = false) {
       mergeLeadQueue(remoteQueue);
     }
 
-    // Save fresh data + timestamp to localStorage cache
+    // Save permanently to IndexedDB (no 5MB limit!) + stamp timestamp
+    await LeadsIDB.save(leadQueue);
     try {
-      localStorage.setItem(LEADS_CACHE_KEY, JSON.stringify(leadQueue));
       localStorage.setItem(LEADS_CACHE_TS, String(Date.now()));
-    } catch(e) {
-      console.warn('Quota exceeded when caching leads from Firestore', e);
-    }
+      if (leadQueue.length <= 1500) {
+        localStorage.setItem(LEADS_CACHE_KEY, JSON.stringify(leadQueue));
+      } else {
+        localStorage.removeItem(LEADS_CACHE_KEY); // Avoid 5MB overflow; IndexedDB is source of truth
+      }
+    } catch(e) {}
     saveLeadQueueToLocalStorage();
     renderLeadQueue();
 
     if (leadQueue.length > 0) {
-      showToast('✅ Leads Ready', `${leadQueue.length} leads loaded!`, 'success');
+      showToast('✅ Leads Cached', `${leadQueue.length} leads saved offline! Future opens use 0 reads.`, 'success');
     }
   } catch (err) {
     console.warn('Could not fetch remote lead queue:', err);
     showToast('⚠️ Offline Mode', 'Using cached leads. Sync when connection is restored.', 'info');
+  } finally {
+    isFetchingLeads = false;
   }
 }
 
@@ -2141,8 +2243,16 @@ function mergeLeadQueue(remoteQueue) {
 }
 
 function saveLeadQueueToLocalStorage() {
+  // Always persist to IndexedDB (handles 30,000+ leads without 5MB limit)
+  if (typeof LeadsIDB !== 'undefined') {
+    LeadsIDB.save(leadQueue);
+  }
   try {
-    localStorage.setItem("telecaller_lead_queue", JSON.stringify(leadQueue));
+    if (leadQueue.length <= 1500) {
+      localStorage.setItem("telecaller_lead_queue", JSON.stringify(leadQueue));
+    } else {
+      localStorage.removeItem("telecaller_lead_queue");
+    }
   } catch(e) {
     console.warn("Could not save lead queue to localStorage due to quota.", e);
   }
@@ -2767,6 +2877,7 @@ async function enforceSecurityStatus() {
       if (prevRaw !== nextRaw) {
         try { localStorage.setItem('telecaller_assigned_folders', nextRaw); } catch(e){}
         leadQueue = [];
+        if (typeof LeadsIDB !== 'undefined') await LeadsIDB.clear();
         try {
           localStorage.removeItem(LEADS_CACHE_KEY);
           localStorage.removeItem(LEADS_CACHE_TS);
@@ -2954,6 +3065,7 @@ async function handleCallerLogin(event) {
     
     // Clear any previous user's cached leads before loading this user's allowed folders
     leadQueue = [];
+    if (typeof LeadsIDB !== 'undefined') await LeadsIDB.clear();
     try {
       localStorage.removeItem(LEADS_CACHE_KEY);
       localStorage.removeItem(LEADS_CACHE_TS);
@@ -2982,6 +3094,7 @@ function logoutCaller() {
     try { localStorage.removeItem(LEADS_CACHE_KEY); } catch(e) {}
     try { localStorage.removeItem(LEADS_CACHE_TS); } catch(e) {}
     try { localStorage.removeItem("telecaller_lead_queue"); } catch(e) {}
+    if (typeof LeadsIDB !== 'undefined') LeadsIDB.clear();
     leadQueue = [];
     try { sessionStorage.removeItem("telecaller_auth_token"); } catch(e) {}
     try { sessionStorage.removeItem("telecaller_agent_name"); } catch(e) {}

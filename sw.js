@@ -1,7 +1,7 @@
 /* Allied Telecalling PWA Service Worker
    Version: 2.0 — Mobile-First Build */
 
-const CACHE_NAME = 'allied-call-v45';
+const CACHE_NAME = 'allied-call-v46';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
