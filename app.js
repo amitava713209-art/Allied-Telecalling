@@ -3156,11 +3156,11 @@ async function openAdminTeamModal() {
   const body = document.getElementById('admin-team-modal-body');
   if (modal) modal.classList.remove('hidden-modal');
   const teamBtn = document.getElementById('admin-tab-team');
+  const reportBtn = document.getElementById('admin-tab-report');
   const auditBtn = document.getElementById('admin-tab-audit');
-  if (teamBtn && auditBtn) {
-    teamBtn.style.background = '#4f46e5'; teamBtn.style.color = '#fff'; teamBtn.style.borderColor = '#4f46e5';
-    auditBtn.style.background = '#fff'; auditBtn.style.color = '#334155'; auditBtn.style.borderColor = '#cbd5e1';
-  }
+  if (teamBtn) { teamBtn.style.background = '#4f46e5'; teamBtn.style.color = '#fff'; teamBtn.style.borderColor = '#4f46e5'; }
+  if (reportBtn) { reportBtn.style.background = '#fff'; reportBtn.style.color = '#334155'; reportBtn.style.borderColor = '#cbd5e1'; }
+  if (auditBtn) { auditBtn.style.background = '#fff'; auditBtn.style.color = '#334155'; auditBtn.style.borderColor = '#cbd5e1'; }
   if (!db) {
     if (body) body.innerHTML = '<div style="color:red;padding:1rem;">Database not connected.</div>';
     return;
@@ -3532,27 +3532,169 @@ function updateFolderPillStyle(checkbox) {
 let cachedAuditLogs = [];
 
 function switchAdminModalTab(tab) {
-  const teamBtn = document.getElementById('admin-tab-team');
-  const auditBtn = document.getElementById('admin-tab-audit');
-  if (teamBtn && auditBtn) {
-    if (tab === 'audit') {
-      auditBtn.style.background = '#4f46e5';
-      auditBtn.style.color = '#fff';
-      auditBtn.style.borderColor = '#4f46e5';
-      teamBtn.style.background = '#fff';
-      teamBtn.style.color = '#334155';
-      teamBtn.style.borderColor = '#cbd5e1';
-      loadSecurityAuditLogs();
+  const tabs = {
+    team: document.getElementById('admin-tab-team'),
+    report: document.getElementById('admin-tab-report'),
+    audit: document.getElementById('admin-tab-audit')
+  };
+  Object.keys(tabs).forEach(k => {
+    const btn = tabs[k];
+    if (!btn) return;
+    if (k === tab) {
+      btn.style.background = '#4f46e5';
+      btn.style.color = '#fff';
+      btn.style.borderColor = '#4f46e5';
     } else {
-      teamBtn.style.background = '#4f46e5';
-      teamBtn.style.color = '#fff';
-      teamBtn.style.borderColor = '#4f46e5';
-      auditBtn.style.background = '#fff';
-      auditBtn.style.color = '#334155';
-      auditBtn.style.borderColor = '#cbd5e1';
-      openAdminTeamModal();
+      btn.style.background = '#fff';
+      btn.style.color = '#334155';
+      btn.style.borderColor = '#cbd5e1';
     }
+  });
+
+  if (tab === 'audit') {
+    loadSecurityAuditLogs();
+  } else if (tab === 'report') {
+    const todayIso = getTodayISTIso();
+    renderDailyCallerReport(todayIso);
+  } else {
+    openAdminTeamModal();
   }
+}
+
+function getTodayISTIso(offsetDays = 0) {
+  const now = new Date();
+  // Shift to IST (+5:30) and apply offset
+  const istMs = now.getTime() + (5.5 * 60 * 60 * 1000) + (offsetDays * 24 * 60 * 60 * 1000);
+  const d = new Date(istMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function renderDailyCallerReport(selectedDate) {
+  const body = document.getElementById('admin-team-modal-body');
+  if (!body) return;
+
+  const dateVal = selectedDate !== undefined ? selectedDate : getTodayISTIso();
+  const todayIso = getTodayISTIso(0);
+  const yesterdayIso = getTodayISTIso(-1);
+
+  // Filter callLogs (already cached in memory — 0 extra Firebase reads!)
+  const matchingLogs = (callLogs || []).filter(rec => {
+    if (!rec) return false;
+    if (!dateVal) return true; // All Dates
+    const recDate = getLocalDateISO(rec.timestamp);
+    return recDate === dateVal;
+  });
+
+  // Group by Caller Name (case-insensitive merge, keep clean display casing)
+  const byCaller = {};
+  matchingLogs.forEach(rec => {
+    const rawAgent = (rec.addedBy || 'Unknown Caller').trim();
+    const key = rawAgent.toLowerCase();
+    if (!byCaller[key]) {
+      byCaller[key] = {
+        displayName: rawAgent.charAt(0).toUpperCase() + rawAgent.slice(1),
+        logs: [],
+        uniqueMobiles: new Set(),
+        hot: 0,
+        interested: 0,
+        apts: 0,
+        notAnswered: 0,
+        notInterested: 0
+      };
+    }
+    const g = byCaller[key];
+    g.logs.push(rec);
+    const cleanMob = String(rec.mobile || '').replace(/[^0-9]/g, '').slice(-10);
+    if (cleanMob) g.uniqueMobiles.add(cleanMob);
+    if (rec.status === 'Hot List') g.hot++;
+    if (rec.status === 'Interested') g.interested++;
+    if (rec.appointmentGiven === true) g.apts++;
+    if (rec.status === 'Not Answered') g.notAnswered++;
+    if (rec.status === 'Not Interested') g.notInterested++;
+  });
+
+  const callerList = Object.values(byCaller).sort((a, b) => b.logs.length - a.logs.length);
+
+  let html = `
+    <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; justify-content:space-between; margin-bottom:1rem; background:#f8fafc; padding:0.75rem; border-radius:10px; border:1px solid #e2e8f0;">
+      <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
+        <label style="font-size:0.8rem; font-weight:600; color:#334155;">📅 Date:</label>
+        <input type="date" id="daily-report-date-input" value="${escapeHtml(dateVal)}" onchange="renderDailyCallerReport(this.value)" style="padding:0.35rem 0.5rem; border:1px solid #cbd5e1; border-radius:6px; font-size:0.82rem;">
+        <button type="button" class="btn-outline" onclick="renderDailyCallerReport('${todayIso}')" style="padding:0.3rem 0.6rem; font-size:0.75rem; ${dateVal === todayIso ? 'background:#eef2ff; border-color:#6366f1; color:#3730a3; font-weight:600;' : ''}">Today</button>
+        <button type="button" class="btn-outline" onclick="renderDailyCallerReport('${yesterdayIso}')" style="padding:0.3rem 0.6rem; font-size:0.75rem; ${dateVal === yesterdayIso ? 'background:#eef2ff; border-color:#6366f1; color:#3730a3; font-weight:600;' : ''}">Yesterday</button>
+        <button type="button" class="btn-outline" onclick="renderDailyCallerReport('')" style="padding:0.3rem 0.6rem; font-size:0.75rem; ${dateVal === '' ? 'background:#eef2ff; border-color:#6366f1; color:#3730a3; font-weight:600;' : ''}">All Loaded</button>
+      </div>
+      <div style="font-size:0.82rem; font-weight:700; color:#4f46e5;">
+        Total: ${matchingLogs.length} calls
+      </div>
+    </div>
+  `;
+
+  if (callerList.length === 0) {
+    html += `
+      <div style="text-align:center; padding:2rem 1rem; color:#64748b;">
+        <p style="font-weight:600; margin-bottom:0.35rem;">No calls logged for ${dateVal ? escapeHtml(dateVal) : 'any date'}.</p>
+        <p style="font-size:0.8rem;">Tap <strong>Sync</strong> on the main screen if callers just logged new calls, or pick another date.</p>
+      </div>
+    `;
+  } else {
+    callerList.forEach((c, idx) => {
+      const detailId = `caller-report-details-${idx}`;
+      const rowsHtml = c.logs.map((r, rIdx) => {
+        let timeStr = '';
+        try {
+          const d = new Date(r.timestamp);
+          if (!isNaN(d.getTime())) {
+            timeStr = d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true });
+          } else {
+            timeStr = String(r.timestamp || '');
+          }
+        } catch(e){}
+        const statusColor = r.status === 'Hot List' ? '#dc2626' : (r.status === 'Interested' ? '#16a34a' : (r.status === 'Not Answered' ? '#64748b' : '#b45309'));
+        return `
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem; padding:0.5rem 0; border-bottom:1px solid #f1f5f9; font-size:0.8rem;">
+            <div style="flex:1;">
+              <div style="font-weight:600; color:#0f172a;">${rIdx + 1}. ${escapeHtml(r.name || 'Unnamed')} <span style="font-weight:400; color:#475569; font-family:monospace;">(${escapeHtml(String(r.mobile || 'N/A'))})</span></div>
+              ${r.comments ? `<div style="color:#64748b; font-size:0.75rem; margin-top:2px;">💬 "${escapeHtml(r.comments)}"</div>` : ''}
+            </div>
+            <div style="text-align:right; flex-shrink:0;">
+              <span style="display:inline-block; font-size:0.72rem; font-weight:700; color:${statusColor}; background:#f8fafc; border:1px solid #e2e8f0; padding:1px 6px; border-radius:999px;">${escapeHtml(r.status || 'Logged')}</span>
+              ${r.appointmentGiven ? `<div style="font-size:0.7rem; color:#059669; font-weight:600; margin-top:2px;">📅 Apt: ${escapeHtml(r.appointmentDate || 'Yes')}</div>` : ''}
+              <div style="font-size:0.7rem; color:#94a3b8; margin-top:2px;">${escapeHtml(timeStr)}</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      html += `
+        <div class="team-user-card" style="padding:0.9rem 1rem;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; cursor:pointer;" onclick="const el=document.getElementById('${detailId}'); if(el){ const open=el.style.display==='block'; el.style.display=open?'none':'block'; }">
+            <div>
+              <div style="font-size:1rem; font-weight:700; color:#0f172a;">👤 ${escapeHtml(c.displayName)}</div>
+              <div style="font-size:0.76rem; color:#64748b; margin-top:2px;">
+                <strong>${c.logs.length}</strong> calls (${c.uniqueMobiles.size} unique numbers)
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+              ${c.hot ? `<span style="background:#fee2e2; color:#991b1b; font-size:0.72rem; font-weight:700; padding:2px 7px; border-radius:999px;">🔥 ${c.hot} Hot</span>` : ''}
+              ${c.interested ? `<span style="background:#dcfce7; color:#166534; font-size:0.72rem; font-weight:700; padding:2px 7px; border-radius:999px;">👍 ${c.interested} Int</span>` : ''}
+              ${c.apts ? `<span style="background:#dbeafe; color:#1e40af; font-size:0.72rem; font-weight:700; padding:2px 7px; border-radius:999px;">📅 ${c.apts} Apt</span>` : ''}
+              <span style="background:#f1f5f9; color:#475569; font-size:0.72rem; font-weight:600; padding:2px 7px; border-radius:999px;">📞 ${c.notAnswered} N/A</span>
+              <button type="button" class="btn-outline" style="padding:3px 8px; font-size:0.75rem; color:#4f46e5; border-color:#c7d2fe;">View People ▾</button>
+            </div>
+          </div>
+          <div id="${detailId}" style="display:${callerList.length === 1 ? 'block' : 'none'}; margin-top:0.75rem; padding-top:0.5rem; border-top:1px dashed #cbd5e1; max-height:320px; overflow-y:auto;">
+            ${rowsHtml}
+          </div>
+        </div>
+      `;
+    });
+  }
+
+  body.innerHTML = html;
 }
 
 async function loadSecurityAuditLogs() {
