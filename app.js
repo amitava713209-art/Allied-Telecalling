@@ -730,6 +730,10 @@ function handleFormSubmit(event) {
     }
   } else {
     // --- CREATE NEW CLIENT RECORD ---
+    const measuredCallSec = (typeof consumeCompletedCallDurationSec === "function")
+      ? consumeCompletedCallDurationSec(mobile)
+      : (recordingSeconds > 0 ? recordingSeconds : 0);
+
     const newRecord = {
       id: Date.now().toString(),
       timestamp: new Date().toISOString(),
@@ -744,9 +748,13 @@ function handleFormSubmit(event) {
       biProduct: biRequired ? biProduct : null,
       comments: comments,
       addedBy: addedBy,
+      callDurationSec: measuredCallSec,
       audioRecording: recordedAudioBase64 || null,
       syncStatus: "Pending"
     };
+    if (typeof recordTelemetryCallSaved === "function") {
+      recordTelemetryCallSaved(addedBy, measuredCallSec);
+    }
 
     callLogs.unshift(newRecord);
     saveLogsToLocalStorage();
@@ -850,6 +858,7 @@ async function triggerSheetSync(recordId) {
       biRequired: record.biRequired ? "Yes" : "No",
       biProduct: record.biProduct || "N/A",
       comments: record.comments || "N/A",
+      callDurationSec: Number(record.callDurationSec || 0),
       audioBase64: record.audioRecording || ""
     };
 
@@ -1622,6 +1631,11 @@ async function triggerClickToCall(targetMobile = null) {
     return;
   }
 
+  // Record dial attempt & start silent call duration timer for work-time analytics
+  if (typeof recordTelemetryDialStart === "function") {
+    recordTelemetryDialStart(cleanMobile);
+  }
+
   // Start mic recording in background (browser will ask for permission if needed)
   acquireMicrophoneAndRecord();
 
@@ -1644,6 +1658,9 @@ function triggerWhatsAppChat(targetMobile = null, targetName = "") {
   const greeting = name ? `Hello ${name}, ` : "Hello, ";
   const defaultMsg = encodeURIComponent(`${greeting}thanks for giving us time. Please save this number for further communication regarding your investment plan.`);
   
+  if (typeof recordTelemetryWhatsApp === "function") {
+    recordTelemetryWhatsApp(cleanMobile);
+  }
   const waUrl = `https://wa.me/${cleanMobile}?text=${defaultMsg}`;
   window.open(waUrl, '_blank');
   showToast("WhatsApp Direct", `Opening WhatsApp chat with +${cleanMobile}.`, "success");
@@ -4120,3 +4137,298 @@ function renderSecurityAuditLogs(filterQuery) {
     searchEl.setSelectionRange(searchEl.value.length, searchEl.value.length);
   }
 }
+
+
+// ==========================================================================
+// SILENT WORK-TIME, CALL-DURATION & IDLE-GAP TELEMETRY ENGINE (v48)
+// Syncs lightweight per-day summary to Firestore 'work_telemetry' for Attendance Portal
+// ==========================================================================
+(function initAlliedWorkTelemetry() {
+  const TELEMETRY_LOCAL_KEY = "allied_work_telemetry_v1";
+  const ACTIVE_DIAL_KEY = "allied_active_dial_session";
+  let lastCompletedDial = { mobile: "", durationSec: 0, completedAt: 0 };
+  let flushTimer = null;
+  let dirtyFlag = false;
+
+  function getTodayLocalIso() {
+    const now = new Date();
+    return now.getFullYear() + "-" +
+      String(now.getMonth() + 1).padStart(2, "0") + "-" +
+      String(now.getDate()).padStart(2, "0");
+  }
+
+  function getCurrentAgentName() {
+    const inputVal = (document.getElementById("caller-name")?.value || "").trim();
+    const stored = (localStorage.getItem("telecaller_agent_name") || localStorage.getItem("allied_logged_user") || "").trim();
+    const pillVal = (document.getElementById("logged-user-name")?.textContent || "").trim();
+    const candidate = inputVal || stored || (pillVal && pillVal !== "Locked" ? pillVal : "");
+    return candidate || "";
+  }
+
+  function getAgentSlug(name) {
+    return String(name || "unknown").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "unknown";
+  }
+
+  function loadDailyState(agentName) {
+    const today = getTodayLocalIso();
+    const slug = getAgentSlug(agentName);
+    const key = TELEMETRY_LOCAL_KEY + "_" + today + "_" + slug;
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.date === today) return { key, state: parsed };
+      }
+    } catch (e) {}
+    return {
+      key,
+      state: {
+        date: today,
+        agentName: agentName,
+        agentSlug: slug,
+        dialsAttempted: 0,
+        whatsappSent: 0,
+        callsLogged: 0,
+        totalCallDurationSec: 0,
+        firstActivityIso: "",
+        lastActivityIso: "",
+        activeEpochMinutes: [],
+        hourlyStats: {}
+      }
+    };
+  }
+
+  function saveDailyState(key, state) {
+    try {
+      localStorage.setItem(key, JSON.stringify(state));
+    } catch (e) {}
+  }
+
+  function ensureHourBucket(state, dateObj) {
+    const hrKey = String(dateObj.getHours()).padStart(2, "0");
+    if (!state.hourlyStats[hrKey]) {
+      state.hourlyStats[hrKey] = { dials: 0, logged: 0, callSec: 0, activeMins: 0 };
+    }
+    return state.hourlyStats[hrKey];
+  }
+
+  function markActiveMinute(state, nowMs) {
+    const d = new Date(nowMs);
+    const iso = d.toISOString();
+    if (!state.firstActivityIso) state.firstActivityIso = iso;
+    state.lastActivityIso = iso;
+
+    const epochMin = Math.floor(nowMs / 60000);
+    if (!Array.isArray(state.activeEpochMinutes)) state.activeEpochMinutes = [];
+    if (!state.activeEpochMinutes.includes(epochMin)) {
+      state.activeEpochMinutes.push(epochMin);
+      if (state.activeEpochMinutes.length > 900) {
+        state.activeEpochMinutes = state.activeEpochMinutes.slice(-900);
+      }
+      const bucket = ensureHourBucket(state, d);
+      bucket.activeMins = (bucket.activeMins || 0) + 1;
+      return true;
+    }
+    return false;
+  }
+
+  async function flushTelemetryToFirestore(forceAgentName) {
+    if (typeof db === "undefined" || !db) return;
+    const agentName = (forceAgentName || getCurrentAgentName() || "").trim();
+    if (!agentName || agentName.toLowerCase() === "n/a") return;
+
+    const { key, state } = loadDailyState(agentName);
+    const docId = state.date + "_" + state.agentSlug;
+    try {
+      // Merge with existing cloud doc for the same day/agent so switching phones/tabs never overwrites earlier work
+      const docRef = db.collection("work_telemetry").doc(docId);
+      const snap = await docRef.get();
+      let merged = { ...state };
+      if (snap.exists) {
+        const remote = snap.data() || {};
+        merged.dialsAttempted = Math.max(Number(remote.dialsAttempted || 0), Number(state.dialsAttempted || 0));
+        merged.whatsappSent = Math.max(Number(remote.whatsappSent || 0), Number(state.whatsappSent || 0));
+        merged.callsLogged = Math.max(Number(remote.callsLogged || 0), Number(state.callsLogged || 0));
+        merged.totalCallDurationSec = Math.max(Number(remote.totalCallDurationSec || 0), Number(state.totalCallDurationSec || 0));
+        if (remote.firstActivityIso && (!merged.firstActivityIso || remote.firstActivityIso < merged.firstActivityIso)) {
+          merged.firstActivityIso = remote.firstActivityIso;
+        }
+        if (remote.lastActivityIso && (!merged.lastActivityIso || remote.lastActivityIso > merged.lastActivityIso)) {
+          merged.lastActivityIso = remote.lastActivityIso;
+        }
+        const minSet = new Set([
+          ...(Array.isArray(remote.activeEpochMinutes) ? remote.activeEpochMinutes : []),
+          ...(Array.isArray(state.activeEpochMinutes) ? state.activeEpochMinutes : [])
+        ]);
+        merged.activeEpochMinutes = Array.from(minSet).sort((a, b) => a - b).slice(-900);
+
+        const mergedHours = { ...(remote.hourlyStats || {}) };
+        Object.keys(state.hourlyStats || {}).forEach(hk => {
+          const rH = mergedHours[hk] || { dials: 0, logged: 0, callSec: 0, activeMins: 0 };
+          const lH = state.hourlyStats[hk];
+          mergedHours[hk] = {
+            dials: Math.max(Number(rH.dials || 0), Number(lH.dials || 0)),
+            logged: Math.max(Number(rH.logged || 0), Number(lH.logged || 0)),
+            callSec: Math.max(Number(rH.callSec || 0), Number(lH.callSec || 0)),
+            activeMins: Math.max(Number(rH.activeMins || 0), Number(lH.activeMins || 0))
+          };
+        });
+        merged.hourlyStats = mergedHours;
+      }
+
+      merged.activeMinutes = Array.isArray(merged.activeEpochMinutes) ? merged.activeEpochMinutes.length : 0;
+      merged.updatedAt = new Date().toISOString();
+
+      await docRef.set(merged, { merge: true });
+      saveDailyState(key, merged);
+      dirtyFlag = false;
+    } catch (err) {
+      console.warn("[Telemetry] Firestore sync warning:", err);
+    }
+  }
+
+  function scheduleFlush(immediate, forceAgentName) {
+    dirtyFlag = true;
+    if (immediate) {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      flushTelemetryToFirestore(forceAgentName);
+      return;
+    }
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        if (dirtyFlag) flushTelemetryToFirestore();
+      }, 90 * 1000);
+    }
+  }
+
+  // Record dial tap & start timer for return-from-dialer call duration measurement
+  window.recordTelemetryDialStart = function(cleanMobile) {
+    const now = Date.now();
+    try {
+      localStorage.setItem(ACTIVE_DIAL_KEY, JSON.stringify({
+        mobile: String(cleanMobile || "").slice(-10),
+        startedAt: now
+      }));
+    } catch (e) {}
+
+    const agentName = getCurrentAgentName();
+    if (!agentName) return;
+    const { key, state } = loadDailyState(agentName);
+    state.dialsAttempted = (state.dialsAttempted || 0) + 1;
+    markActiveMinute(state, now);
+    const bucket = ensureHourBucket(state, new Date(now));
+    bucket.dials = (bucket.dials || 0) + 1;
+    saveDailyState(key, state);
+    scheduleFlush(true, agentName);
+  };
+
+  function finalizePendingDialIfReturned() {
+    try {
+      const raw = localStorage.getItem(ACTIVE_DIAL_KEY);
+      if (!raw) return;
+      const dialObj = JSON.parse(raw);
+      localStorage.removeItem(ACTIVE_DIAL_KEY);
+      if (!dialObj || !dialObj.startedAt) return;
+
+      const now = Date.now();
+      const elapsedSec = Math.round((now - dialObj.startedAt) / 1000);
+      // Realistic call duration window: 5 seconds to 30 minutes (1800s)
+      if (elapsedSec >= 5 && elapsedSec <= 1800) {
+        lastCompletedDial = {
+          mobile: dialObj.mobile || "",
+          durationSec: elapsedSec,
+          completedAt: now
+        };
+        const agentName = getCurrentAgentName();
+        if (agentName) {
+          const { key, state } = loadDailyState(agentName);
+          state.totalCallDurationSec = (state.totalCallDurationSec || 0) + elapsedSec;
+          // Credit every minute spanned by the phone call as active work!
+          for (let t = dialObj.startedAt; t <= now; t += 60000) {
+            markActiveMinute(state, t);
+          }
+          markActiveMinute(state, now);
+          const bucket = ensureHourBucket(state, new Date(dialObj.startedAt));
+          bucket.callSec = (bucket.callSec || 0) + elapsedSec;
+          saveDailyState(key, state);
+          scheduleFlush(true, agentName);
+        }
+      }
+    } catch (e) {}
+  }
+
+  window.consumeCompletedCallDurationSec = function(mobile) {
+    const clean = String(mobile || "").replace(/[^0-9]/g, "").slice(-10);
+    const now = Date.now();
+    if (lastCompletedDial.durationSec > 0 && (now - lastCompletedDial.completedAt) < 10 * 60 * 1000) {
+      if (!lastCompletedDial.mobile || !clean || lastCompletedDial.mobile === clean) {
+        const sec = lastCompletedDial.durationSec;
+        lastCompletedDial = { mobile: "", durationSec: 0, completedAt: 0 };
+        return sec;
+      }
+    }
+    return (typeof recordingSeconds === "number" && recordingSeconds > 0) ? recordingSeconds : 0;
+  };
+
+  window.recordTelemetryWhatsApp = function(cleanMobile) {
+    const agentName = getCurrentAgentName();
+    if (!agentName) return;
+    const now = Date.now();
+    const { key, state } = loadDailyState(agentName);
+    state.whatsappSent = (state.whatsappSent || 0) + 1;
+    markActiveMinute(state, now);
+    saveDailyState(key, state);
+    scheduleFlush(false, agentName);
+  };
+
+  window.recordTelemetryCallSaved = function(agentNameParam, callSec) {
+    const agentName = (agentNameParam || getCurrentAgentName() || "").trim();
+    if (!agentName) return;
+    const now = Date.now();
+    const { key, state } = loadDailyState(agentName);
+    state.callsLogged = (state.callsLogged || 0) + 1;
+    markActiveMinute(state, now);
+    const bucket = ensureHourBucket(state, new Date(now));
+    bucket.logged = (bucket.logged || 0) + 1;
+    saveDailyState(key, state);
+    scheduleFlush(true, agentName);
+  };
+
+  // Passive real-user interaction tracking (only counts minutes with genuine taps/typing/scrolling)
+  let lastRecordedMin = 0;
+  function handleUserInteraction() {
+    const now = Date.now();
+    const curMin = Math.floor(now / 60000);
+    if (curMin === lastRecordedMin) return;
+    const agentName = getCurrentAgentName();
+    if (!agentName) return;
+    lastRecordedMin = curMin;
+    const { key, state } = loadDailyState(agentName);
+    const added = markActiveMinute(state, now);
+    if (added) {
+      saveDailyState(key, state);
+      scheduleFlush(false, agentName);
+    }
+  }
+
+  ["click", "keydown", "touchstart", "input"].forEach(evt => {
+    document.addEventListener(evt, handleUserInteraction, { passive: true });
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      finalizePendingDialIfReturned();
+    } else if (dirtyFlag) {
+      flushTelemetryToFirestore();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    finalizePendingDialIfReturned();
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (dirtyFlag) flushTelemetryToFirestore();
+  });
+})();
