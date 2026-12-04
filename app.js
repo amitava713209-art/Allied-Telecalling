@@ -337,7 +337,13 @@ async function fetchRemoteLogs() {
   if (refreshBtn) refreshBtn.disabled = true;
 
   try {
-    const snapshot = await db.collection('call_logs').orderBy('timestamp', 'desc').limit(200).get();
+    // Query ISO timestamps (2025- to 2099-) so legacy "31/07/2026" strings never bury today's calls
+    const snapshot = await db.collection('call_logs')
+      .where('timestamp', '>=', '2025-')
+      .where('timestamp', '<', '2099-')
+      .orderBy('timestamp', 'desc')
+      .limit(200)
+      .get();
     const records = [];
     snapshot.forEach(doc => {
       records.push({ id: doc.id, ...doc.data() });
@@ -347,21 +353,27 @@ async function fetchRemoteLogs() {
       mergeLogs(records);
       saveLogsToLocalStorage();
 
-      // Architecture upgrade: Sync 'Called' statuses using just the 200 call logs (0 extra reads!)
-      let queueUpdated = false;
+      // Sync 'Called' statuses locally using a fast Set lookup (0 extra Firestore reads!)
+      const calledMobiles = new Set();
       records.forEach(rec => {
-        if (rec && rec.mobile) {
-          const clean = String(rec.mobile).replace(/[^0-9]/g, "").slice(-10);
-          const leadItem = leadQueue.find(l => String(l.mobile).replace(/[^0-9]/g, "").slice(-10) === clean);
-          if (leadItem && leadItem.status !== "Called") {
-            leadItem.status = "Called";
+        const rawMob = rec && (rec.mobileNumber || rec.mobile);
+        if (rawMob) {
+          const clean = String(rawMob).replace(/[^0-9]/g, "").slice(-10);
+          if (clean.length >= 10) calledMobiles.add(clean);
+        }
+      });
+      let queueUpdated = false;
+      if (calledMobiles.size > 0 && leadQueue.length > 0) {
+        for (let i = 0; i < leadQueue.length; i++) {
+          const clean = String(leadQueue[i].mobile || "").replace(/[^0-9]/g, "").slice(-10);
+          if (clean && calledMobiles.has(clean) && leadQueue[i].status !== "Called") {
+            leadQueue[i].status = "Called";
             queueUpdated = true;
           }
         }
-      });
+      }
       if (queueUpdated) {
         saveLeadQueueToLocalStorage();
-        try { localStorage.setItem('allied_leads_cache', JSON.stringify(leadQueue)); } catch(e){}
         renderLeadQueue();
       }
 
@@ -852,12 +864,7 @@ async function triggerSheetSync(recordId) {
     
     await db.collection('call_logs').doc(recordId).set(payload);
 
-    // 2. Update Lead Queue document (0 reads!)
-    const cleanMobile = String(record.mobile).replace(/[^0-9]/g, "").slice(-10);
-    const matchedLead = leadQueue.find(l => String(l.mobile).replace(/[^0-9]/g, "").slice(-10) === cleanMobile);
-    if (matchedLead && matchedLead.id) {
-      await db.collection('leads').doc(matchedLead.id).update({ status: "Called" }).catch(()=>console.log("Lead status update failed"));
-    }
+    // Lead 'Called' status syncs automatically to all callers from call_logs (0 extra lead reads/writes)
 
     callLogs[index].syncStatus = "Synced";
     saveLogsToLocalStorage();
@@ -1964,54 +1971,156 @@ async function handleExcelUpload(event) {
   reader.readAsArrayBuffer(file);
 }
 
+// =============================================
+// 📦 OPTION C: CHUNKED LEAD STORAGE ENGINE (500 leads / doc)
+// Reduces 30,000+ Firestore reads down to ~60 reads (500x reduction)
+// =============================================
+const LEAD_CHUNK_SIZE = 500;
+
+function slugifyFolderName(str) {
+  return String(str || 'general')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40) || 'general';
+}
+
+function packLeadsIntoChunks(leads, chunkSize = LEAD_CHUNK_SIZE, batchPrefix = null) {
+  if (!Array.isArray(leads) || leads.length === 0) return [];
+  const byFolder = new Map();
+  leads.forEach((lead, idx) => {
+    if (!lead) return;
+    const folder = sanitizeText(lead.sourceFile).trim() || 'General Batch';
+    if (!byFolder.has(folder)) byFolder.set(folder, []);
+    byFolder.get(folder).push({
+      id: lead.id || `lead_${Date.now()}_${idx}`,
+      name: sanitizeText(lead.name) || `Lead ${idx + 1}`,
+      mobile: lead.mobile ? String(lead.mobile).replace(/[^0-9]/g, '') : 'N/A',
+      age: sanitizeText(lead.age),
+      gender: sanitizeText(lead.gender),
+      city: sanitizeText(lead.city),
+      category: sanitizeText(lead.category),
+      sourceFile: folder,
+      status: lead.status || 'Pending'
+    });
+  });
+
+  const now = Date.now();
+  const prefix = batchPrefix || `b_${now}`;
+  const chunks = [];
+
+  byFolder.forEach((folderLeads, folder) => {
+    const slug = slugifyFolderName(folder);
+    for (let i = 0; i < folderLeads.length; i += chunkSize) {
+      const slice = folderLeads.slice(i, i + chunkSize);
+      const chunkIndex = Math.floor(i / chunkSize);
+      chunks.push({
+        docId: `${prefix}_${slug}_${String(chunkIndex).padStart(4, '0')}`,
+        sourceFile: folder,
+        chunkIndex: chunkIndex,
+        count: slice.length,
+        updatedAt: now,
+        leadsJson: JSON.stringify(slice)
+      });
+    }
+  });
+
+  return chunks;
+}
+
+function unpackLeadChunks(chunkDocs) {
+  if (!Array.isArray(chunkDocs) || chunkDocs.length === 0) return [];
+  const leads = [];
+  chunkDocs.forEach(doc => {
+    if (!doc) return;
+    const folderFallback = sanitizeText(doc.sourceFile).trim() || 'General Batch';
+    if (typeof doc.leadsJson === 'string' && doc.leadsJson.length > 0) {
+      try {
+        const parsed = JSON.parse(doc.leadsJson);
+        if (Array.isArray(parsed)) {
+          parsed.forEach(item => {
+            if (item) {
+              if (!item.sourceFile) item.sourceFile = folderFallback;
+              leads.push(item);
+            }
+          });
+        }
+      } catch (e) {
+        console.warn('Skipping malformed lead chunk:', doc.id, e);
+      }
+    } else if (Array.isArray(doc.leads)) {
+      doc.leads.forEach(item => {
+        if (item) {
+          if (!item.sourceFile) item.sourceFile = folderFallback;
+          leads.push(item);
+        }
+      });
+    }
+  });
+  return leads;
+}
+
 async function syncCentralLeadQueue(newLeads, replace = false) {
   if (!db) return;
   if (!replace && (!newLeads || newLeads.length === 0)) return;
-  
+
   try {
-    const leadsRef = db.collection('leads');
-    
+    const chunksRef = db.collection('lead_chunks');
+
     if (replace) {
-      // Clear old leads first (max 500 per batch, so we fetch and delete)
-      const snapshot = await leadsRef.get();
+      // Clear old chunk docs cleanly in batches of 400 (~60 docs total instead of 30,000!)
+      const snapshot = await chunksRef.get();
       if (!snapshot.empty) {
+        for (let i = 0; i < snapshot.docs.length; i += 400) {
+          const batch = db.batch();
+          snapshot.docs.slice(i, i + 400).forEach(doc => batch.delete(doc.ref));
+          await batch.commit();
+        }
+      }
+    }
+
+    const uploadedFolders = new Set();
+    let chunksWritten = 0;
+
+    if (newLeads && newLeads.length > 0) {
+      const chunks = packLeadsIntoChunks(newLeads, LEAD_CHUNK_SIZE);
+      for (let i = 0; i < chunks.length; i += 400) {
         const batch = db.batch();
-        snapshot.docs.forEach(doc => {
-          batch.delete(doc.ref);
+        const group = chunks.slice(i, i + 400);
+        group.forEach(ch => {
+          uploadedFolders.add(ch.sourceFile);
+          const docRef = chunksRef.doc(ch.docId);
+          batch.set(docRef, {
+            sourceFile: ch.sourceFile,
+            chunkIndex: ch.chunkIndex,
+            count: ch.count,
+            updatedAt: ch.updatedAt,
+            leadsJson: ch.leadsJson
+          });
+          chunksWritten++;
         });
         await batch.commit();
       }
     }
 
-    if (newLeads && newLeads.length > 0) {
-      // Add new leads in batches of 400
-      let batch = db.batch();
-      let count = 0;
-
-      for (const lead of newLeads) {
-        const docRef = leadsRef.doc(lead.id || `lead_${Date.now()}_${Math.random().toString(36).substr(2,9)}`);
-        batch.set(docRef, lead);
-        count++;
-
-        if (count === 400) {
-          await batch.commit();
-          batch = db.batch();
-          count = 0;
-        }
-      }
-      if (count > 0) {
-        await batch.commit();
-      }
-    }
-    
-    // Stamp leads_meta so callers' Smart Sync knows a new batch was uploaded (1 write)
+    // Stamp config/leads_meta so callers' Smart Sync knows a new chunk batch is ready (1 write)
     const uploadTs = Date.now();
-    await db.collection('config').doc('leads_meta').set({ lastUploadAt: uploadTs }, { merge: true }).catch(() => {});
+    const allKnownFolders = new Set(Array.from(uploadedFolders));
+    if (!replace) {
+      leadQueue.forEach(l => {
+        if (l && l.sourceFile) allKnownFolders.add(String(l.sourceFile).trim());
+      });
+    }
+    await db.collection('config').doc('leads_meta').set({
+      chunkMode: true,
+      lastUploadAt: uploadTs,
+      folders: Array.from(allKnownFolders).sort()
+    }, { merge: true }).catch(() => {});
     try { localStorage.setItem(LEADS_CACHE_TS, String(uploadTs)); } catch(e) {}
 
-    console.log(`Lead queue synced to Firebase: ${newLeads ? newLeads.length : 0} leads (replace=${replace}).`);
+    console.log(`Chunked lead queue synced to Firebase: ${newLeads ? newLeads.length : 0} leads in ${chunksWritten} chunk doc(s) (replace=${replace}).`);
   } catch (err) {
-    console.warn("Could not sync central lead queue:", err);
+    console.warn("Could not sync central chunked lead queue:", err);
   }
 }
 
@@ -2159,39 +2268,61 @@ async function fetchCentralLeadQueue(forceSync = false) {
       }
     }
 
-    // Step 2: Cache is genuinely empty OR forceSync requested -> fetch from Firestore ONCE
-    showToast('🔄 Syncing leads...', 'Downloading leads once to device cache...', 'info');
+    // Step 2: Cache is genuinely empty OR forceSync requested -> fetch CHUNKS from Firestore (500x fewer reads!)
+    showToast('🔄 Syncing leads...', 'Downloading lead chunks to device cache...', 'info');
     let snapshot;
     if (isRestrictedCaller && allowedFolders.length > 0 && allowedFolders.length <= 30 && !allowedFolders.includes('General Batch')) {
-      // Server-side filtered query: only downloads leads from assigned folders (saves quota + tighter security)
-      snapshot = await db.collection('leads').where('sourceFile', 'in', allowedFolders).get();
+      // Server-side filtered chunk query: e.g. 3,500 leads = only 7 reads!
+      snapshot = await db.collection('lead_chunks').where('sourceFile', 'in', allowedFolders).get();
     } else {
-      snapshot = await db.collection('leads').get();
+      // All chunks: e.g. 30,441 leads = only ~61 reads!
+      snapshot = await db.collection('lead_chunks').get();
     }
-    const remoteQueue = [];
-    snapshot.forEach(doc => remoteQueue.push({ id: doc.id, ...doc.data() }));
+    const chunkDocs = [];
+    snapshot.forEach(doc => chunkDocs.push({ id: doc.id, ...doc.data() }));
+    const remoteQueue = unpackLeadChunks(chunkDocs);
 
     if (remoteQueue.length === 0 && isRestrictedCaller) {
       leadQueue = [];
-    } else {
+    } else if (remoteQueue.length > 0) {
       mergeLeadQueue(remoteQueue);
+
+      // Overlay 'Called' status from already-loaded callLogs (0 extra reads!)
+      if (Array.isArray(callLogs) && callLogs.length > 0) {
+        const calledMobiles = new Set();
+        callLogs.forEach(rec => {
+          const rawMob = rec && (rec.mobile || rec.mobileNumber);
+          if (rawMob) {
+            const clean = String(rawMob).replace(/[^0-9]/g, '').slice(-10);
+            if (clean.length >= 10) calledMobiles.add(clean);
+          }
+        });
+        if (calledMobiles.size > 0) {
+          leadQueue.forEach(l => {
+            const clean = String(l.mobile || '').replace(/[^0-9]/g, '').slice(-10);
+            if (clean && calledMobiles.has(clean)) l.status = 'Called';
+          });
+        }
+      }
     }
 
     // Save permanently to IndexedDB (no 5MB limit!) + stamp timestamp
-    await LeadsIDB.save(leadQueue);
-    try {
-      localStorage.setItem(LEADS_CACHE_TS, String(Date.now()));
-      if (leadQueue.length <= 1500) {
-        localStorage.setItem(LEADS_CACHE_KEY, JSON.stringify(leadQueue));
-      } else {
-        localStorage.removeItem(LEADS_CACHE_KEY); // Avoid 5MB overflow; IndexedDB is source of truth
-      }
-    } catch(e) {}
-    saveLeadQueueToLocalStorage();
-    renderLeadQueue();
+    if (leadQueue.length > 0 || isRestrictedCaller) {
+      await LeadsIDB.save(leadQueue);
+      try {
+        localStorage.setItem(LEADS_CACHE_TS, String(Date.now()));
+        if (leadQueue.length <= 1500) {
+          localStorage.setItem(LEADS_CACHE_KEY, JSON.stringify(leadQueue));
+        } else {
+          localStorage.removeItem(LEADS_CACHE_KEY); // Avoid 5MB overflow; IndexedDB is source of truth
+        }
+      } catch(e) {}
+      saveLeadQueueToLocalStorage();
+      renderLeadQueue();
+    }
 
     if (leadQueue.length > 0) {
-      showToast('✅ Leads Cached', `${leadQueue.length} leads saved offline! Future opens use 0 reads.`, 'success');
+      showToast('✅ Leads Cached', `${leadQueue.length} leads loaded in just ${chunkDocs.length} read(s)!`, 'success');
     }
   } catch (err) {
     console.warn('Could not fetch remote lead queue:', err);
@@ -2595,29 +2726,7 @@ function markLeadStatus(leadId, newStatus) {
   if (index !== -1) {
     leadQueue[index].status = newStatus;
     saveLeadQueueToLocalStorage();
-    // Also update the leads cache so other callers see it on next sync
-    try {
-      localStorage.setItem(LEADS_CACHE_KEY, JSON.stringify(leadQueue));
-    } catch(e) {
-      console.warn("Quota exceeded caching lead status", e);
-    }
     renderLeadQueue();
-    // Write to Firestore so Jayeeta / other callers get updated status immediately
-    if (db) {
-      db.collection('leads').doc(leadId).update({ status: newStatus }).catch(() => {
-        // If doc doesn't exist by ID, try finding by mobile number
-        const lead = leadQueue[index];
-        if (lead && lead.mobile) {
-          db.collection('leads').where('mobile', '==', String(lead.mobile)).get().then(snap => {
-            if (!snap.empty) {
-              const batch = db.batch();
-              snap.forEach(doc => batch.update(doc.ref, { status: newStatus }));
-              batch.commit();
-            }
-          });
-        }
-      });
-    }
   }
 }
 
@@ -3289,17 +3398,28 @@ async function openAdminTeamModal() {
   }
 
   try {
-    const snap = await db.collection('users').get();
+    const [snap, metaDoc] = await Promise.all([
+      db.collection('users').get(),
+      db.collection('config').doc('leads_meta').get().catch(() => null)
+    ]);
     const users = [];
     snap.forEach(doc => {
       users.push({ id: doc.id, ...doc.data() });
     });
 
-    // Detect all unique folder names in leadQueue + any already assigned to users
+    const metaData = (metaDoc && metaDoc.exists) ? metaDoc.data() : {};
+    const chunkModeActive = metaData.chunkMode === true;
+
+    // Detect all unique folder names in leadQueue + leads_meta + any already assigned to users
     const detectedFolders = new Set(['Imported Leads', 'General Batch']);
     leadQueue.forEach(l => {
       if (l.sourceFile) detectedFolders.add(l.sourceFile.trim());
     });
+    if (Array.isArray(metaData.folders)) {
+      metaData.folders.forEach(f => {
+        if (f && f !== 'ALL') detectedFolders.add(String(f).trim());
+      });
+    }
     users.forEach(u => {
       if (Array.isArray(u.assignedFolders)) {
         u.assignedFolders.forEach(f => {
@@ -3309,10 +3429,86 @@ async function openAdminTeamModal() {
     });
     const folderList = Array.from(detectedFolders).sort();
 
-    renderAdminTeamList(users, folderList);
+    renderAdminTeamList(users, folderList, chunkModeActive);
   } catch (err) {
     console.error('Error fetching users:', err);
-    if (body) body.innerHTML = `<div style="color:red;padding:1rem;">Failed to load team data: ${err.message}</div>`;
+    if (body) {
+      const localCount = Array.isArray(leadQueue) ? leadQueue.length : 0;
+      const chunkEst = Math.ceil(localCount / LEAD_CHUNK_SIZE);
+      body.innerHTML = `
+        <div style="color:#991b1b; background:#fee2e2; border:1px solid #fca5a5; border-radius:10px; padding:1rem; margin-bottom:1rem; font-size:0.85rem;">
+          <strong>Firebase Reads Temporarily Paused:</strong> ${escapeHtml(err.message)}
+        </div>
+        ${localCount > 0 ? `
+        <div style="background:#ecfdf5; border:1px solid #6ee7b7; border-radius:10px; padding:1rem; font-size:0.85rem;">
+          <div style="font-weight:700; color:#065f46; margin-bottom:0.35rem;">⚡ Finish Option C Migration Now (0 Reads Required!)</div>
+          <p style="color:#047857; margin-bottom:0.75rem;">Your browser already holds <strong>${localCount.toLocaleString()} leads</strong> locally. Click below to pack them into <strong>${chunkEst} chunks</strong> in Firebase right now using 0 reads and only ${chunkEst} writes.</p>
+          <button type="button" class="save-btn-sm" id="migrate-chunks-btn" onclick="adminMigrateLocalLeadsToChunks()" style="background:#059669;">
+            ⚡ Pack & Upload ${localCount.toLocaleString()} Leads to Chunks
+          </button>
+        </div>` : ''}
+      `;
+    }
+  }
+}
+
+async function adminMigrateLocalLeadsToChunks() {
+  if (!db || !Array.isArray(leadQueue) || leadQueue.length === 0) {
+    showToast('No Local Leads', 'No leads loaded in your browser to pack.', 'error');
+    return;
+  }
+  const btn = document.getElementById('migrate-chunks-btn');
+  const folderCounts = {};
+  leadQueue.forEach(l => {
+    const f = (l && l.sourceFile) ? String(l.sourceFile).trim() : 'General Batch';
+    folderCounts[f] = (folderCounts[f] || 0) + 1;
+  });
+  const summary = Object.entries(folderCounts).map(([k, v]) => `• ${k}: ${v} leads`).join('\n');
+  const chunks = packLeadsIntoChunks(leadQueue, LEAD_CHUNK_SIZE, 'mig');
+  if (!confirm(`Pack ${leadQueue.length.toLocaleString()} leads into ${chunks.length} Firebase chunks (0 reads, ${chunks.length} writes)?\n\nFolders:\n${summary}`)) {
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '⏳ Packing & uploading chunks...';
+  }
+
+  try {
+    const chunksRef = db.collection('lead_chunks');
+    for (let i = 0; i < chunks.length; i += 400) {
+      const batch = db.batch();
+      chunks.slice(i, i + 400).forEach(ch => {
+        batch.set(chunksRef.doc(ch.docId), {
+          sourceFile: ch.sourceFile,
+          chunkIndex: ch.chunkIndex,
+          count: ch.count,
+          updatedAt: ch.updatedAt,
+          leadsJson: ch.leadsJson
+        });
+      });
+      await batch.commit();
+    }
+    const now = Date.now();
+    await db.collection('config').doc('leads_meta').set({
+      chunkMode: true,
+      totalLeads: leadQueue.length,
+      totalChunks: chunks.length,
+      lastUploadAt: now,
+      migratedAt: new Date(now).toISOString(),
+      folders: Object.keys(folderCounts).sort()
+    }, { merge: true });
+    try { localStorage.setItem(LEADS_CACHE_TS, String(now)); } catch(e) {}
+    showToast('✅ Option C Active!', `${leadQueue.length.toLocaleString()} leads packed into just ${chunks.length} chunks!`, 'success');
+    if (btn) {
+      btn.innerHTML = `✅ Done! ${chunks.length} chunks live`;
+    }
+  } catch (err) {
+    showToast('Migration Error', err.message, 'error');
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '⚡ Retry Chunk Migration';
+    }
   }
 }
 
@@ -3321,13 +3517,34 @@ function closeAdminTeamModal() {
   if (modal) modal.classList.add('hidden-modal');
 }
 
-function renderAdminTeamList(users, folderList) {
+function renderAdminTeamList(users, folderList, chunkModeActive = false) {
   const body = document.getElementById('admin-team-modal-body');
   if (!body) return;
+
+  const localCount = Array.isArray(leadQueue) ? leadQueue.length : 0;
+  const chunkEst = Math.ceil(localCount / LEAD_CHUNK_SIZE);
 
   let html = `<div style="margin-bottom:1rem; font-size:0.85rem; color:#475569;">
     Add new callers, control access status, reset bound phones, and assign visible lead folders in 1 click.
   </div>`;
+
+  if (!chunkModeActive && localCount > 0) {
+    html += `
+      <div style="background:#ecfdf5; border:1px solid #6ee7b7; border-radius:10px; padding:0.85rem 1rem; margin-bottom:1rem; font-size:0.82rem;">
+        <div style="font-weight:700; color:#065f46; margin-bottom:0.25rem;">⚡ One-Click Chunk Storage Upgrade (Option C)</div>
+        <div style="color:#047857; margin-bottom:0.6rem;">Pack your ${localCount.toLocaleString()} loaded leads into ${chunkEst} chunks (500× fewer Firebase reads, 0 reads used).</div>
+        <button type="button" class="save-btn-sm" id="migrate-chunks-btn" onclick="adminMigrateLocalLeadsToChunks()" style="background:#059669;">
+          ⚡ Pack ${localCount.toLocaleString()} Leads into ${chunkEst} Chunks
+        </button>
+      </div>
+    `;
+  } else if (chunkModeActive) {
+    html += `
+      <div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:0.5rem 0.85rem; margin-bottom:1rem; font-size:0.78rem; color:#166534;">
+        ✅ <strong>Option C Chunk Storage Active:</strong> Leads are packed 500 per document (~500× fewer Firebase reads).
+      </div>
+    `;
+  }
 
   // ➕ ADD NEW CALLER CARD
   html += `
