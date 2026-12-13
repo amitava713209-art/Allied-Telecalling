@@ -2544,19 +2544,41 @@ function clearLeadQueue() {
   }
 }
 
-function renderLeadQueue(leadsToShow) {
-  const container = document.getElementById('lead-queue-container');
-  const badge = document.getElementById('queue-badge-count');
-  const dirSelect = document.getElementById('batch-directory-select');
-  if (!container) return;
+let adminPreviewUser = null;
+let adminTeamUsersCache = [];
 
+function getEffectiveFolderAccess() {
+  if (adminPreviewUser) {
+    const folders = Array.isArray(adminPreviewUser.assignedFolders) ? adminPreviewUser.assignedFolders : ['ALL'];
+    return {
+      isAdmin: false,
+      isRestricted: !folders.includes('ALL'),
+      allowedFolders: folders,
+      displayName: adminPreviewUser.name || adminPreviewUser.id
+    };
+  }
   const userRole = localStorage.getItem('telecaller_user_role') || 'Caller';
   let allowedFolders = ['ALL'];
   try {
     const raw = localStorage.getItem('telecaller_assigned_folders');
     if (raw) allowedFolders = JSON.parse(raw);
   } catch(e){}
-  const isRestrictedCaller = (userRole !== 'Admin') && !allowedFolders.includes('ALL');
+  const isAdmin = (userRole === 'Admin');
+  return {
+    isAdmin,
+    isRestricted: !isAdmin && !allowedFolders.includes('ALL'),
+    allowedFolders,
+    displayName: localStorage.getItem('telecaller_agent_name') || ''
+  };
+}
+
+function renderLeadQueue(leadsToShow) {
+  const container = document.getElementById('lead-queue-container');
+  const badge = document.getElementById('queue-badge-count');
+  const dirSelect = document.getElementById('batch-directory-select');
+  if (!container) return;
+
+  const { isRestricted: isRestrictedCaller, allowedFolders } = getEffectiveFolderAccess();
 
   // 1. Populate Lead Directory Selector Dropdown
   if (dirSelect) {
@@ -3423,6 +3445,7 @@ async function openAdminTeamModal() {
     snap.forEach(doc => {
       users.push({ id: doc.id, ...doc.data() });
     });
+    adminTeamUsersCache = users;
 
     const metaData = (metaDoc && metaDoc.exists) ? metaDoc.data() : {};
     const chunkModeActive = metaData.chunkMode === true;
@@ -3533,6 +3556,85 @@ function closeAdminTeamModal() {
   const modal = document.getElementById('admin-team-modal');
   if (modal) modal.classList.add('hidden-modal');
 }
+
+function enterAdminPreview(uid) {
+  const role = localStorage.getItem('telecaller_user_role') || 'Caller';
+  if (role !== 'Admin') {
+    showToast('Access Denied', 'Only Admin can preview employee portals.', 'error');
+    return;
+  }
+  const user = adminTeamUsersCache.find(u => u.id === uid);
+  if (!user) {
+    showToast('User Not Found', 'Please refresh the Team list and try again.', 'error');
+    return;
+  }
+
+  const assignedFolders = (Array.isArray(user.assignedFolders)) ? user.assignedFolders : ['ALL'];
+  adminPreviewUser = {
+    id: uid,
+    name: user.name || uid,
+    assignedFolders
+  };
+
+  closeAdminTeamModal();
+
+  // Show yellow preview banner
+  const banner = document.getElementById('admin-preview-banner');
+  const label = document.getElementById('admin-preview-label');
+  const folderSummary = assignedFolders.includes('ALL')
+    ? 'All Folders'
+    : (assignedFolders.length > 0 ? assignedFolders.join(', ') : 'No folders assigned (0 leads)');
+  if (label) label.textContent = `👁️ Admin Preview: Viewing as ${adminPreviewUser.name} — Folders: ${folderSummary}`;
+  if (banner) banner.classList.remove('hidden');
+
+  // Switch UI to match Caller portal (without touching localStorage or boundDevice!)
+  const badgeName   = document.getElementById('logged-user-name');
+  const agentInput  = document.getElementById('caller-name');
+  const exportBtn   = document.getElementById('export-csv-btn');
+  const uploadLabel = document.querySelector('label[for="excel-file-input"]');
+  const clearBtn    = document.getElementById('clear-queue-btn');
+
+  if (badgeName)   badgeName.innerText = `${adminPreviewUser.name} (Preview)`;
+  if (agentInput)  agentInput.value = adminPreviewUser.name;
+  if (exportBtn)   exportBtn.style.display   = 'none';
+  if (uploadLabel) uploadLabel.style.display = 'none';
+  if (clearBtn)    clearBtn.style.display    = 'none';
+
+  // Re-render Lead Queue using this employee's exact folder permissions (0 Firestore reads!)
+  activeBatchDirectory = 'ALL';
+  window.leadDisplayLimit = 100;
+  renderLeadQueue();
+  showToast('Preview Active', `Viewing ${adminPreviewUser.name}'s portal (their phone lock was NOT touched).`, 'info');
+}
+
+function exitAdminPreview() {
+  adminPreviewUser = null;
+  const banner = document.getElementById('admin-preview-banner');
+  if (banner) banner.classList.add('hidden');
+
+  const name        = localStorage.getItem('telecaller_agent_name') || 'admin';
+  const role        = localStorage.getItem('telecaller_user_role') || 'Admin';
+  const isAdmin     = (role === 'Admin');
+  const badgeName   = document.getElementById('logged-user-name');
+  const agentInput  = document.getElementById('caller-name');
+  const exportBtn   = document.getElementById('export-csv-btn');
+  const uploadLabel = document.querySelector('label[for="excel-file-input"]');
+  const clearBtn    = document.getElementById('clear-queue-btn');
+
+  if (badgeName)   badgeName.innerText = name + (isAdmin ? ' 👑' : '');
+  if (agentInput)  agentInput.value = name;
+  if (exportBtn)   exportBtn.style.display   = isAdmin ? 'inline-flex' : 'none';
+  if (uploadLabel) uploadLabel.style.display = isAdmin ? 'flex' : 'none';
+  if (clearBtn)    clearBtn.style.display    = isAdmin ? 'flex' : 'none';
+
+  activeBatchDirectory = 'ALL';
+  window.leadDisplayLimit = 100;
+  renderLeadQueue();
+  showToast('Admin View Restored', 'Back to full Admin portal.', 'success');
+}
+
+window.enterAdminPreview = enterAdminPreview;
+window.exitAdminPreview = exitAdminPreview;
 
 function renderAdminTeamList(users, folderList, chunkModeActive = false) {
   const body = document.getElementById('admin-team-modal-body');
@@ -3691,7 +3793,12 @@ function renderAdminTeamList(users, folderList, chunkModeActive = false) {
         </div>
         ` : '<div style="font-size:0.75rem; color:#64748b; font-style:italic;">Admin has access to all lead folders automatically.</div>'}
 
-        <div style="margin-top:0.75rem; text-align:right;">
+        <div style="margin-top:0.75rem; display:flex; justify-content:flex-end; gap:0.5rem; flex-wrap:wrap;">
+          ${role !== 'Admin' ? `
+          <button type="button" class="btn-outline" onclick="enterAdminPreview('${uid}')" style="border-color:#6366f1; color:#4f46e5; font-weight:600; font-size:0.8rem; padding:0.45rem 0.75rem;">
+            👁️ Preview Portal
+          </button>
+          ` : ''}
           <button type="button" class="save-btn-sm" onclick="adminSaveUser('${uid}')" id="save-btn-${uid}">
             <i data-lucide="check"></i> Save User Access
           </button>

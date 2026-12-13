@@ -18,7 +18,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Allied Call">
-  <link rel="stylesheet" href="style.css?v=48">
+  <link rel="stylesheet" href="style.css?v=49">
   <!-- Firebase SDK -->
   <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
@@ -74,6 +74,14 @@
       </button>
     </div>
   </header>
+
+  <!-- 👁️ ADMIN PREVIEW MODE BANNER -->
+  <div id="admin-preview-banner" class="hidden" style="background:#fef3c7; border-bottom:2px solid #f59e0b; color:#92400e; padding:0.55rem 1rem; display:flex; align-items:center; justify-content:space-between; gap:0.75rem; font-size:0.84rem; font-weight:600; flex-wrap:wrap;">
+    <span id="admin-preview-label">👁️ Admin Preview Mode</span>
+    <button type="button" onclick="exitAdminPreview()" style="background:#b45309; color:#fff; border:none; border-radius:6px; padding:0.35rem 0.75rem; font-size:0.78rem; font-weight:700; cursor:pointer; flex-shrink:0;">
+      ← Back to Admin
+    </button>
+  </div>
 
   <!-- STATS STRIP (always visible) -->
   <div class="stats-strip">
@@ -459,7 +467,7 @@
 </div>
 
 <!-- Scripts -->
-<script src="app.js?v=48"></script>
+<script src="app.js?v=49"></script>
 <script>
 // ✅ Register Service Worker — required for PWA install prompt on Android/Chrome
 if ('serviceWorker' in navigator) {
