@@ -2973,16 +2973,27 @@ window.addEventListener("resize", () => {
 // --- 🔒 SECURITY ACCESS & PIN AUTHENTICATION ENGINE ---
 
 
-// --- DEVICE ID: stable fingerprint from browser properties ---
+// --- DEVICE ID: persistent unique ID per phone (survives Chrome auto-updates, blocks 2nd phones) ---
 function getStableDeviceId() {
+  // 1. Always reuse this device's saved ID so Chrome/OS auto-updates never cause false lockouts
   try {
-    const ua = navigator.userAgent || '';
+    const saved = localStorage.getItem('telecaller_device_id');
+    if (saved && saved.length > 4) {
+      try { sessionStorage.setItem('telecaller_device_id', saved); } catch(e){}
+      return saved;
+    }
+  } catch(e) {}
+
+  // 2. First time on this phone: generate a unique permanent ID & persist it
+  try {
+    const stableUa = (navigator.userAgent || '').replace(/\/[0-9]+(\.[0-9]+)*/g, '');
     const sc = (window.screen.width || 0) + 'x' + (window.screen.height || 0);
     const tz = (Intl && Intl.DateTimeFormat ? Intl.DateTimeFormat().resolvedOptions().timeZone : '') || '';
-    const raw = ua + sc + tz;
+    const raw = stableUa + sc + tz;
     let h = 0;
     for (let i = 0; i < raw.length; i++) { h = Math.imul(31, h) + raw.charCodeAt(i) | 0; }
-    const id = 'fp_' + Math.abs(h).toString(36);
+    const randSalt = Math.random().toString(36).slice(2, 6);
+    const id = 'fp_' + Math.abs(h).toString(36) + '_' + randSalt;
     try { localStorage.setItem('telecaller_device_id', id); } catch(e){}
     try { sessionStorage.setItem('telecaller_device_id', id); } catch(e){}
     return id;
